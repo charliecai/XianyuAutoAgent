@@ -210,7 +210,7 @@ class BaseAgent:
             {"role": "user", "content": user_msg}
         ]
 
-    def _call_llm(self, messages: List[Dict], temperature: float = 0.4) -> str:
+    def _call_llm(self, messages: List[Dict], temperature: float = 0.2) -> str:
         """调用大模型"""
         response = self.client.chat.completions.create(
             model=os.getenv("MODEL_NAME", "qwen-max"),
@@ -242,7 +242,7 @@ class PriceAgent(BaseAgent):
 
     def _calc_temperature(self, bargain_count: int) -> float:
         """动态温度策略"""
-        return min(0.3 + bargain_count * 0.15, 0.9)
+        return min(0.1 + bargain_count * 0.15, 0.9)
 
 
 class TechAgent(BaseAgent):
@@ -255,7 +255,7 @@ class TechAgent(BaseAgent):
         response = self.client.chat.completions.create(
             model=os.getenv("MODEL_NAME", "qwen-max"),
             messages=messages,
-            temperature=0.4,
+            temperature=0.2,
             max_tokens=500,
             top_p=0.8,
             extra_body={

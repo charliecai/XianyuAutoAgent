@@ -13,15 +13,19 @@ class ChatContextManager:
     支持按会话ID检索对话历史，以及议价次数统计。
     """
     
-    def __init__(self, max_history=100, db_path="data/chat_history.db"):
+    def __init__(self, max_history=None, db_path="data/chat_history.db"):
         """
         初始化聊天上下文管理器
-        
+
         Args:
-            max_history: 每个对话保留的最大消息数
+            max_history: 每个对话保留的最大消息数（如果为None则从环境变量读取，默认100）
             db_path: SQLite数据库文件路径
         """
-        self.max_history = max_history
+        # 如果没有传入max_history，则从环境变量读取，默认为100
+        if max_history is None:
+            self.max_history = int(os.getenv("MAX_HISTORY", "100"))
+        else:
+            self.max_history = max_history
         self.db_path = db_path
         self._init_db()
         
@@ -137,22 +141,22 @@ class ChatContextManager:
     def get_item_info(self, item_id):
         """
         从数据库获取商品信息
-        
+
         Args:
             item_id: 商品ID
-            
+
         Returns:
             dict: 商品信息字典，如果不存在返回None
         """
         conn = sqlite3.connect(self.db_path)
         cursor = conn.cursor()
-        
+
         try:
             cursor.execute(
                 "SELECT data FROM items WHERE item_id = ?",
                 (item_id,)
             )
-            
+
             result = cursor.fetchone()
             if result:
                 return json.loads(result[0])
@@ -160,6 +164,26 @@ class ChatContextManager:
         except Exception as e:
             logger.error(f"获取商品信息时出错: {e}")
             return None
+        finally:
+            conn.close()
+
+    def get_all_item_ids(self):
+        """
+        获取数据库中所有商品的ID列表
+
+        Returns:
+            list: 商品ID列表
+        """
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+
+        try:
+            cursor.execute("SELECT item_id FROM items")
+            results = cursor.fetchall()
+            return [row[0] for row in results]
+        except Exception as e:
+            logger.error(f"获取所有商品ID时出错: {e}")
+            return []
         finally:
             conn.close()
 

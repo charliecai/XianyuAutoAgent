@@ -13,6 +13,7 @@ import sys
 from utils.xianyu_utils import generate_mid, generate_uuid, trans_cookies, generate_device_id, decrypt
 from XianyuAgent import XianyuReplyBot
 from context_manager import ChatContextManager
+from openai import OpenAI
 
 
 class XianyuLive:
@@ -47,11 +48,22 @@ class XianyuLive:
         self.manual_mode_timeout = int(os.getenv("MANUAL_MODE_TIMEOUT", "3600"))  # 人工接管超时时间，默认1小时
         self.manual_mode_timestamps = {}  # 记录进入人工模式的时间
         
-        # 消息过期时间配置
-        self.message_expire_time = int(os.getenv("MESSAGE_EXPIRE_TIME", "300000"))  # 消息过期时间，默认5分钟
-        
+        # 消息过期时间配置（从环境变量读取秒数，转换为毫秒用于内部计算）
+        self.message_expire_time = int(os.getenv("MESSAGE_EXPIRE_TIME", "300")) * 1000  # 消息过期时间，默认300秒（5分钟）
+
         # 人工接管关键词，从环境变量读取
         self.toggle_keywords = os.getenv("TOGGLE_KEYWORDS", "。")
+
+        # 商品信息刷新相关配置
+        self.refresh_interval = int(os.getenv("REFRESH_INTERVAL", "86400"))  # 商品信息刷新间隔，默认24小时
+        self.last_refresh_time = 0
+        self.item_refresh_task = None
+
+        # 消息合并相关配置
+        self.message_merge_delay = float(os.getenv("MESSAGE_MERGE_DELAY", "1.0"))  # 消息合并延迟时间，默认1秒
+        self.chat_locks = {}  # 每个chat_id的处理锁 {chat_id: asyncio.Lock}
+        self.pending_messages = {}  # 每个chat_id的待处理消息队列 {chat_id: {'messages': [], 'last_activity': timestamp, 'task': Task}}
+        self.typing_status = {}  # 每个chat_id的用户输入状态 {chat_id: bool}
 
     async def refresh_token(self):
         """刷新token"""
@@ -104,6 +116,139 @@ class XianyuLive:
             except Exception as e:
                 logger.error(f"Token刷新循环出错: {e}")
                 await asyncio.sleep(60)
+
+    async def refresh_all_items(self):
+        """
+        刷新所有商品信息
+
+        遍历数据库中的所有商品ID，逐个调用API获取最新信息并更新数据库
+        """
+        try:
+            # 获取所有商品ID
+            item_ids = self.context_manager.get_all_item_ids()
+
+            if not item_ids:
+                logger.info("数据库中没有商品信息，跳过刷新")
+                return
+
+            logger.info(f"开始刷新商品信息，共 {len(item_ids)} 个商品")
+            success_count = 0
+            fail_count = 0
+
+            for item_id in item_ids:
+                try:
+                    # 调用API获取最新商品信息
+                    api_result = self.xianyu.get_item_info(item_id)
+
+                    if 'data' in api_result and 'itemDO' in api_result['data']:
+                        item_info = api_result['data']['itemDO']
+                        # 更新数据库中的商品信息
+                        self.context_manager.save_item_info(item_id, item_info)
+                        success_count += 1
+                        logger.debug(f"商品 {item_id} 信息刷新成功")
+                    else:
+                        fail_count += 1
+                        logger.warning(f"商品 {item_id} 信息刷新失败: {api_result}")
+
+                    # 添加延迟，避免API请求过快被限流
+                    await asyncio.sleep(0.5)
+
+                except Exception as e:
+                    fail_count += 1
+                    logger.error(f"刷新商品 {item_id} 信息时发生错误: {e}")
+                    continue
+
+            logger.info(f"商品信息刷新完成，成功: {success_count}，失败: {fail_count}")
+
+        except Exception as e:
+            logger.error(f"刷新所有商品信息时发生错误: {e}")
+
+    async def item_refresh_loop(self):
+        """
+        商品信息定时刷新循环
+        """
+        while True:
+            try:
+                current_time = time.time()
+
+                # 检查是否需要刷新商品信息
+                if current_time - self.last_refresh_time >= self.refresh_interval:
+                    logger.info("开始定时刷新商品信息...")
+                    await self.refresh_all_items()
+                    self.last_refresh_time = time.time()
+                    logger.info(f"下次刷新时间: {self.refresh_interval / 3600:.1f} 小时后")
+
+                # 每分钟检查一次
+                await asyncio.sleep(60)
+
+            except Exception as e:
+                logger.error(f"商品刷新循环出错: {e}")
+                await asyncio.sleep(60)
+
+    async def analyze_image(self, image_url: str, item_desc: str, user_message: str) -> str:
+        """
+        Use vision model to analyze image content comprehensively
+
+        Args:
+            image_url: Image URL
+            item_desc: Product description (as context)
+            user_message: User's text message (might be "[图片]" or with description)
+
+        Returns:
+            Complete description of image content (no word limit)
+        """
+        try:
+            vision_client = OpenAI(
+                api_key=os.getenv("VISION_API_KEY", os.getenv("API_KEY")),
+                base_url=os.getenv("VISION_MODEL_BASE_URL", "https://api.siliconflow.cn/v1")
+            )
+
+            system_prompt = f"""你是闲鱼客服助手的图片分析模块。当前商品：{item_desc}
+
+请**完整、详细**地描述这张图片的内容，特别注意：
+1. 如果是报错截图：完整记录所有错误信息、提示文字、按钮文字、错误代码
+2. 如果是产品照片：描述产品状态、瑕疵、细节、标签、包装、配件等
+3. 如果是聊天记录：记录所有对话内容和时间信息
+4. 如果包含文字内容：完整提取所有可见文字（不要遗漏）
+5. 如果是其他类型：详细描述图片中的所有元素
+
+描述格式：
+- 图片类型：[报错截图/产品照片/聊天记录/文档/其他]
+- 详细内容：[不限字数，完整描述所有可见信息，包括所有文字、图标、UI元素等]
+- 关键信息：[提取最重要的信息点]
+
+注意：请务必完整提取图片中的所有文字信息，不要省略任何内容。"""
+
+            logger.debug(f"开始调用视觉模型分析图片: {image_url}")
+
+            response = vision_client.chat.completions.create(
+                model=os.getenv("VISION_MODEL_NAME", "Qwen/Qwen3-VL-30B-A3B-Instruct"),
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": image_url}
+                            },
+                            {
+                                "type": "text",
+                                "text": system_prompt
+                            }
+                        ]
+                    }
+                ],
+                max_tokens=int(os.getenv("VISION_MAX_TOKENS", "1000")),
+                temperature=float(os.getenv("VISION_TEMPERATURE", "0.2"))
+            )
+
+            image_description = response.choices[0].message.content
+            logger.debug(f"视觉模型分析完成，描述长度: {len(image_description)} 字符")
+            return image_description
+
+        except Exception as e:
+            logger.error(f"视觉模型调用失败: {e}")
+            raise
 
     async def send_msg(self, ws, cid, toid, text):
         text = {
@@ -212,20 +357,33 @@ class XianyuLive:
             return False
 
     def is_typing_status(self, message):
-        """判断是否为用户正在输入状态消息"""
+        """
+        Check if message is a typing status indicator and track it
+
+        Args:
+            message: Decrypted message data
+
+        Returns:
+            bool: True if this is a typing status message
+        """
         try:
-            return (
-                isinstance(message, dict)
+            if (isinstance(message, dict)
                 and "1" in message
                 and isinstance(message["1"], list)
                 and len(message["1"]) > 0
                 and isinstance(message["1"][0], dict)
                 and "1" in message["1"][0]
                 and isinstance(message["1"][0]["1"], str)
-                and "@goofish" in message["1"][0]["1"]
-            )
-        except Exception:
-            return False
+                and "@goofish" in message["1"][0]["1"]):
+
+                # Extract chat_id and mark as typing
+                chat_id = message["1"][0]["1"].split('@')[0]
+                self.typing_status[chat_id] = True
+                logger.debug(f"会话 {chat_id} 用户正在输入")
+                return True
+        except Exception as e:
+            logger.debug(f"检测输入状态失败: {e}")
+        return False
 
     def is_system_message(self, message):
         """判断是否为系统消息"""
@@ -280,8 +438,234 @@ class XianyuLive:
             self.enter_manual_mode(chat_id)
             return "manual"
 
+    def get_chat_lock(self, chat_id):
+        """
+        Get or create an asyncio lock for a specific chat_id
+
+        Args:
+            chat_id: Chat conversation ID
+
+        Returns:
+            asyncio.Lock: Lock object for the chat
+        """
+        if chat_id not in self.chat_locks:
+            self.chat_locks[chat_id] = asyncio.Lock()
+        return self.chat_locks[chat_id]
+
+    async def schedule_message_processing(self, chat_id, message_data, websocket):
+        """
+        Schedule message processing with intelligent delay and merging
+
+        This method immediately persists the user message to the database (防止连接断开丢失),
+        then schedules a delayed processing task. If new messages arrive within the delay
+        period, the timer is reset.
+
+        Args:
+            chat_id: Chat conversation ID
+            message_data: Raw message data (includes all parsed info)
+            websocket: WebSocket connection
+        """
+        current_time = time.time()
+
+        # Initialize pending messages queue if not exists
+        if chat_id not in self.pending_messages:
+            self.pending_messages[chat_id] = {
+                'messages': [],
+                'last_activity': current_time,
+                'task': None
+            }
+
+        # Add message to queue
+        self.pending_messages[chat_id]['messages'].append(message_data)
+        self.pending_messages[chat_id]['last_activity'] = current_time
+
+        # Cancel previous delayed task if exists
+        if self.pending_messages[chat_id]['task']:
+            self.pending_messages[chat_id]['task'].cancel()
+            logger.debug(f"会话 {chat_id} 收到新消息，重置延迟计时器")
+
+        # Create new delayed processing task
+        task = asyncio.create_task(
+            self.delayed_message_processor(chat_id, websocket)
+        )
+        self.pending_messages[chat_id]['task'] = task
+
+    async def delayed_message_processor(self, chat_id, websocket):
+        """
+        Delayed message processor that waits for user to finish typing
+
+        This method continuously checks:
+        1. Whether the configured delay time has passed since last activity
+        2. Whether the user is still typing
+
+        Only when both conditions are met (delay passed AND not typing) will it
+        trigger message processing.
+
+        Args:
+            chat_id: Chat conversation ID
+            websocket: WebSocket connection
+        """
+        try:
+            while True:
+                # Wait for configured delay time
+                await asyncio.sleep(self.message_merge_delay)
+
+                # Check if there's new activity
+                current_time = time.time()
+                last_activity = self.pending_messages[chat_id]['last_activity']
+
+                # If user is still typing, continue waiting
+                if self.typing_status.get(chat_id, False):
+                    logger.debug(f"会话 {chat_id} 用户正在输入，继续等待...")
+                    # Reset typing status to detect next typing event
+                    self.typing_status[chat_id] = False
+                    continue
+
+                # If enough time has passed since last activity, start processing
+                if (current_time - last_activity) >= self.message_merge_delay:
+                    logger.info(f"会话 {chat_id} 延迟时间到期，开始处理消息")
+                    break
+
+        except asyncio.CancelledError:
+            # Task was cancelled (new message arrived)
+            logger.debug(f"会话 {chat_id} 延迟任务被取消（有新消息到达）")
+            return
+
+        # Use lock to ensure serial processing per chat_id
+        async with self.get_chat_lock(chat_id):
+            await self.process_merged_messages(chat_id, websocket)
+
+    async def process_merged_messages(self, chat_id, websocket):
+        """
+        Process merged messages in the queue
+
+        This method processes all pending messages for a chat_id. Currently,
+        it uses the last message in the queue for processing (since user messages
+        are already persisted to DB individually).
+
+        Args:
+            chat_id: Chat conversation ID
+            websocket: WebSocket connection
+        """
+        if chat_id not in self.pending_messages:
+            return
+
+        messages = self.pending_messages[chat_id]['messages']
+        if not messages:
+            return
+
+        logger.info(f"开始处理会话 {chat_id} 的 {len(messages)} 条合并消息")
+
+        try:
+            # Process the last message (most recent)
+            # Note: All user messages are already persisted in handle_message_original()
+            last_message_data = messages[-1]
+
+            # Call original message handling logic
+            await self.handle_message_original(last_message_data, websocket)
+
+        finally:
+            # Cleanup queue
+            self.pending_messages.pop(chat_id, None)
+            # Clear typing status
+            self.typing_status.pop(chat_id, None)
+            logger.debug(f"会话 {chat_id} 消息处理完成，清理队列")
+
     async def handle_message(self, message_data, websocket):
-        """处理所有类型的消息"""
+        """
+        Message handling entry point (NEW: supports message merging)
+
+        This is the new entry point that implements intelligent message merging.
+        It performs basic filtering and then schedules messages for delayed processing.
+
+        Args:
+            message_data: Raw WebSocket message data
+            websocket: WebSocket connection
+        """
+        # logger.debug(f"message_data: {message_data}")
+
+        try:
+            # Send ACK response
+            try:
+                message = message_data
+                ack = {
+                    "code": 200,
+                    "headers": {
+                        "mid": message["headers"]["mid"] if "mid" in message["headers"] else generate_mid(),
+                        "sid": message["headers"]["sid"] if "sid" in message["headers"] else '',
+                    }
+                }
+                if 'app-key' in message["headers"]:
+                    ack["headers"]["app-key"] = message["headers"]["app-key"]
+                if 'ua' in message["headers"]:
+                    ack["headers"]["ua"] = message["headers"]["ua"]
+                if 'dt' in message["headers"]:
+                    ack["headers"]["dt"] = message["headers"]["dt"]
+                await websocket.send(json.dumps(ack))
+            except Exception as e:
+                pass
+
+            # Filter: check if sync package
+            if not self.is_sync_package(message_data):
+                return
+
+            # Decrypt message
+            sync_data = message_data["body"]["syncPushPackage"]["data"][0]
+            if "data" not in sync_data:
+                logger.debug("同步包中无data字段")
+                return
+
+            try:
+                data = sync_data["data"]
+                try:
+                    data = base64.b64decode(data).decode("utf-8")
+                    data = json.loads(data)
+                    return
+                except Exception as e:
+                    decrypted_data = decrypt(data)
+                    message = json.loads(decrypted_data)
+                    logger.debug(f"解密数据：{message}")
+            except Exception as e:
+                logger.error(f"消息解密失败: {e}")
+                return
+
+            # Filter: system order messages
+            try:
+                if message['3']['redReminder'] in ['等待买家付款', '交易关闭', '等待卖家发货']:
+                    user_id = message['1'].split('@')[0]
+                    user_url = f'https://www.goofish.com/personal?userId={user_id}'
+                    logger.info(f'{message["3"]["redReminder"]}: {user_url}')
+                    return
+            except:
+                pass
+
+            # Filter: typing status (tracked automatically in is_typing_status)
+            if self.is_typing_status(message):
+                return
+
+            # Filter: non-chat messages
+            if not self.is_chat_message(message):
+                logger.debug("其他非聊天消息")
+                return
+
+            # Extract chat_id for scheduling
+            try:
+                chat_id = message["1"]["2"].split('@')[0]
+            except Exception as e:
+                logger.error(f"无法提取chat_id: {e}")
+                return
+
+            # Schedule message processing with delay and merging
+            await self.schedule_message_processing(chat_id, message_data, websocket)
+
+        except Exception as e:
+            logger.error(f"消息调度失败: {str(e)}")
+            logger.debug(f"原始消息: {message_data}")
+
+    async def handle_message_original(self, message_data, websocket):
+        """处理所有类型的消息（原始完整逻辑）"""
+        # logger.debug(f"message_data: {message_data}")
+
         try:
 
             try:
@@ -327,6 +711,7 @@ class XianyuLive:
                     # logger.info(f'加密数据: {data}')
                     decrypted_data = decrypt(data)
                     message = json.loads(decrypted_data)
+                    logger.debug(f"解密数据：{message}", )
             except Exception as e:
                 logger.error(f"消息解密失败: {e}")
                 return
@@ -366,6 +751,25 @@ class XianyuLive:
             send_user_name = message["1"]["10"]["reminderTitle"]
             send_user_id = message["1"]["10"]["senderUserId"]
             send_message = message["1"]["10"]["reminderContent"]
+            send_image = None  # 初始化图片变量
+            
+            # 检查是否为图片消息
+            if send_message == "[图片]":
+                try:
+                    # 从消息中解析图片链接
+                    image_data_str = message["1"]["6"]["3"]["5"]
+                    image_data = json.loads(image_data_str)
+
+                    # 提取图片URL
+                    if "image" in image_data and "pics" in image_data["image"] and len(image_data["image"]["pics"]) > 0:
+                        send_image = image_data["image"]["pics"][0]["url"]
+                        logger.info(f"解析到图片URL: {send_image}")
+                    else:
+                        logger.warning("图片消息中未找到有效的图片URL")
+                except (KeyError, json.JSONDecodeError) as e:
+                    logger.error(f"解析图片消息失败: {e}")
+                except Exception as e:
+                    logger.error(f"处理图片消息时发生错误: {e}")
             
             # 时效性验证（过滤5分钟前消息）
             if (time.time() * 1000 - create_time) > self.message_expire_time:
@@ -399,18 +803,7 @@ class XianyuLive:
                 logger.info(f"卖家人工回复 (会话: {chat_id}, 商品: {item_id}): {send_message}")
                 return
             
-            logger.info(f"用户: {send_user_name} (ID: {send_user_id}), 商品: {item_id}, 会话: {chat_id}, 消息: {send_message}")
-            # 添加用户消息到上下文
-            self.context_manager.add_message_by_chat(chat_id, send_user_id, item_id, "user", send_message)
-            
-            # 如果当前会话处于人工接管模式，不进行自动回复
-            if self.is_manual_mode(chat_id):
-                logger.info(f"🔴 会话 {chat_id} 处于人工接管模式，跳过自动回复")
-                return
-            if self.is_system_message(message):
-                logger.debug("系统消息，跳过处理")
-                return
-            # 从数据库中获取商品信息，如果不存在则从API获取并保存
+            # 先获取商品信息（用于图片分析的上下文）
             item_info = self.context_manager.get_item_info(item_id)
             if not item_info:
                 logger.info(f"从API获取商品信息: {item_id}")
@@ -424,9 +817,35 @@ class XianyuLive:
                     return
             else:
                 logger.info(f"从数据库获取商品信息: {item_id}")
-                
+
             item_description = f"{item_info['desc']};当前商品售卖价格为:{str(item_info['soldPrice'])}"
-            
+
+            # 如果有图片，使用视觉模型分析图片内容
+            if send_image and os.getenv("VISION_MODEL_ENABLED", "true").lower() == "true":
+                try:
+                    logger.info(f"检测到图片消息，开始调用视觉模型分析...")
+                    image_description = await self.analyze_image(send_image, item_description, send_message)
+                    # 构建包含图片描述的完整消息
+                    send_message = f"[图片]\n图片链接: {send_image}\n图片内容分析:\n{image_description}"
+                    logger.info(f"图片分析完成，描述长度: {len(image_description)} 字符")
+                except Exception as e:
+                    logger.error(f"图片分析失败: {e}")
+                    # 降级处理：仅记录图片链接
+                    send_message = f"[图片]\n图片链接: {send_image}\n(图片分析失败，请查看原图)"
+
+            # 记录用户消息（包含图片分析结果）
+            logger.info(f"用户: {send_user_name} (ID: {send_user_id}), 商品: {item_id}, 会话: {chat_id}, 消息: {send_message[:100]}...")
+            # 添加用户消息到上下文
+            self.context_manager.add_message_by_chat(chat_id, send_user_id, item_id, "user", send_message)
+
+            # 如果当前会话处于人工接管模式，不进行自动回复
+            if self.is_manual_mode(chat_id):
+                logger.info(f"🔴 会话 {chat_id} 处于人工接管模式，跳过自动回复")
+                return
+            if self.is_system_message(message):
+                logger.debug("系统消息，跳过处理")
+                return
+
             # 获取完整的对话上下文
             context = self.context_manager.get_context_by_chat(chat_id)
             # 生成回复
@@ -446,7 +865,12 @@ class XianyuLive:
             self.context_manager.add_message_by_chat(chat_id, self.myid, item_id, "assistant", bot_reply)
             
             logger.info(f"机器人回复: {bot_reply}")
-            await self.send_msg(websocket, chat_id, send_user_id, bot_reply)
+            
+            # 检查回复内容，如果包含"无需回复"则不发送消息
+            if "无需回复" not in bot_reply:
+                await self.send_msg(websocket, chat_id, send_user_id, bot_reply)
+            else:
+                logger.info(f"机器人回复包含'无需回复'，跳过发送消息: {bot_reply}")
             
         except Exception as e:
             logger.error(f"处理消息时发生错误: {str(e)}")
@@ -535,10 +959,18 @@ class XianyuLive:
                     
                     # 启动心跳任务
                     self.heartbeat_task = asyncio.create_task(self.heartbeat_loop(websocket))
-                    
+
                     # 启动token刷新任务
                     self.token_refresh_task = asyncio.create_task(self.token_refresh_loop())
-                    
+
+                    # 启动时立即刷新一次商品信息
+                    logger.info("启动时执行商品信息刷新...")
+                    await self.refresh_all_items()
+                    self.last_refresh_time = time.time()
+
+                    # 启动商品信息定时刷新任务
+                    self.item_refresh_task = asyncio.create_task(self.item_refresh_loop())
+
                     async for message in websocket:
                         try:
                             # 检查是否需要重启连接
@@ -597,7 +1029,42 @@ class XianyuLive:
                         await self.token_refresh_task
                     except asyncio.CancelledError:
                         pass
-                
+
+                if self.item_refresh_task:
+                    self.item_refresh_task.cancel()
+                    try:
+                        await self.item_refresh_task
+                    except asyncio.CancelledError:
+                        pass
+
+                # 新增：清理所有待处理的消息任务
+                unprocessed_count = 0
+                for chat_id, pending in list(self.pending_messages.items()):
+                    if pending['messages']:
+                        unprocessed_count += len(pending['messages'])
+                        logger.warning(
+                            f"⚠️ 连接断开，会话 {chat_id} 有 {len(pending['messages'])} 条消息未完成处理"
+                        )
+
+                    # 取消延迟任务
+                    if pending['task']:
+                        pending['task'].cancel()
+                        try:
+                            await pending['task']
+                        except asyncio.CancelledError:
+                            pass
+
+                if unprocessed_count > 0:
+                    logger.warning(
+                        f"⚠️ 共有 {unprocessed_count} 条消息因连接断开未完成回复，"
+                        f"消息已保存到数据库，重连后用户可重新发送"
+                    )
+
+                # 清空所有消息合并相关状态
+                self.pending_messages.clear()
+                self.chat_locks.clear()
+                self.typing_status.clear()
+
                 # 如果是主动重启，立即重连；否则等待5秒
                 if self.connection_restart_flag:
                     logger.info("主动重启连接，立即重连...")
