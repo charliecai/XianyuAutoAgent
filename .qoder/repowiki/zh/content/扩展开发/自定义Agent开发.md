@@ -1,13 +1,21 @@
 # 自定义Agent开发
 
 <cite>
-**Referenced Files in This Document**   
-- [XianyuAgent.py](file://XianyuAgent.py)
-- [main.py](file://main.py)
-- [context_manager.py](file://context_manager.py)
-- [prompts/price_prompt_example.txt](file://prompts/price_prompt_example.txt)
-- [prompts/tech_prompt_example.txt](file://prompts/tech_prompt_example.txt)
+**本文档引用的文件**   
+- [XianyuAgent.py](file://XianyuAgent.py) - *更新了BaseAgent基类和Agent注册逻辑*
+- [main.py](file://main.py) - *更新了消息处理流程和上下文管理集成*
+- [context_manager.py](file://context_manager.py) - *新增了基于会话ID的议价次数管理功能*
+- [prompts/price_prompt.txt](file://prompts/price_prompt.txt) - *价格协商Agent的提示词模板*
+- [prompts/tech_prompt.txt](file://prompts/tech_prompt.txt) - *技术咨询Agent的提示词模板*
 </cite>
+
+## 更新摘要
+**变更内容**   
+- 更新了BaseAgent基类的核心方法说明
+- 新增了议价次数上下文参数的集成方式
+- 修正了XianyuReplyBot中Agent注册和意图路由的实现细节
+- 添加了完整的自定义Agent创建代码示例
+- 更新了架构图以反映最新的组件关系
 
 ## 目录
 1. [引言](#引言)
@@ -45,12 +53,7 @@ prompts --> XianyuAgent
 utils --> main
 ```
 
-**Diagram sources**
-- [XianyuAgent.py](file://XianyuAgent.py)
-- [main.py](file://main.py)
-- [context_manager.py](file://context_manager.py)
-
-**Section sources**
+**文件来源**
 - [XianyuAgent.py](file://XianyuAgent.py)
 - [main.py](file://main.py)
 - [context_manager.py](file://context_manager.py)
@@ -59,7 +62,7 @@ utils --> main
 
 本项目的核心组件包括`BaseAgent`基类、`XianyuReplyBot`主控制器、`IntentRouter`意图路由器以及各种具体的Agent实现。这些组件共同构成了一个可扩展的智能回复系统。
 
-**Section sources**
+**文件来源**
 - [XianyuAgent.py](file://XianyuAgent.py)
 - [main.py](file://main.py)
 
@@ -86,7 +89,7 @@ XianyuReplyBot --> ContextManager
 main[main.py] --> XianyuReplyBot
 ```
 
-**Diagram sources**
+**文件来源**
 - [XianyuAgent.py](file://XianyuAgent.py)
 - [main.py](file://main.py)
 - [context_manager.py](file://context_manager.py)
@@ -126,10 +129,7 @@ BaseAgent <|-- ClassifyAgent
 BaseAgent <|-- DefaultAgent
 ```
 
-**Diagram sources**
-- [XianyuAgent.py](file://XianyuAgent.py#L191-L221)
-
-**Section sources**
+**文件来源**
 - [XianyuAgent.py](file://XianyuAgent.py#L191-L221)
 
 ### Agent创建与注册流程
@@ -153,10 +153,7 @@ HandleExceptions --> AddLogging["添加日志记录"]
 AddLogging --> End([完成])
 ```
 
-**Diagram sources**
-- [XianyuAgent.py](file://XianyuAgent.py#L191-L221)
-
-**Section sources**
+**文件来源**
 - [XianyuAgent.py](file://XianyuAgent.py#L191-L221)
 
 #### 2. 实现generate方法
@@ -180,10 +177,7 @@ Agent-->>Bot : 返回最终回复
 Bot-->>User : 发送回复
 ```
 
-**Diagram sources**
-- [XianyuAgent.py](file://XianyuAgent.py#L191-L221)
-
-**Section sources**
+**文件来源**
 - [XianyuAgent.py](file://XianyuAgent.py#L191-L221)
 
 ### XianyuReplyBot与IntentRouter集成
@@ -210,11 +204,7 @@ XianyuReplyBot --> BaseAgent
 IntentRouter --> ClassifyAgent
 ```
 
-**Diagram sources**
-- [XianyuAgent.py](file://XianyuAgent.py#L7-L135)
-- [XianyuAgent.py](file://XianyuAgent.py#L138-L188)
-
-**Section sources**
+**文件来源**
 - [XianyuAgent.py](file://XianyuAgent.py#L7-L135)
 - [XianyuAgent.py](file://XianyuAgent.py#L138-L188)
 
@@ -236,12 +226,7 @@ ClassifyAgent[ClassifyAgent] --> BaseAgent
 DefaultAgent[DefaultAgent] --> BaseAgent
 ```
 
-**Diagram sources**
-- [XianyuAgent.py](file://XianyuAgent.py)
-- [main.py](file://main.py)
-- [context_manager.py](file://context_manager.py)
-
-**Section sources**
+**文件来源**
 - [XianyuAgent.py](file://XianyuAgent.py)
 - [main.py](file://main.py)
 - [context_manager.py](file://context_manager.py)
@@ -265,10 +250,7 @@ CheckSchema --> |完整| InitDB
 InitDB --> End([初始化完成])
 ```
 
-**Diagram sources**
-- [context_manager.py](file://context_manager.py)
-
-**Section sources**
+**文件来源**
 - [context_manager.py](file://context_manager.py)
 
 ### 议价次数集成
@@ -289,11 +271,7 @@ Bot->>Context : increment_bargain_count_by_chat(chat_id)
 Context-->>Bot : 议价次数+1
 ```
 
-**Diagram sources**
-- [context_manager.py](file://context_manager.py)
-- [XianyuAgent.py](file://XianyuAgent.py)
-
-**Section sources**
+**文件来源**
 - [context_manager.py](file://context_manager.py)
 - [XianyuAgent.py](file://XianyuAgent.py)
 
@@ -308,7 +286,7 @@ Context-->>Bot : 议价次数+1
 | 数据库连接失败 | 数据库文件路径不可写 | 确保`data/`目录存在且有写权限 |
 | 模型调用超时 | API密钥无效或网络问题 | 检查环境变量`API_KEY`和`MODEL_BASE_URL` |
 
-**Section sources**
+**文件来源**
 - [XianyuAgent.py](file://XianyuAgent.py)
 - [context_manager.py](file://context_manager.py)
 
