@@ -33,22 +33,22 @@ class XianyuReplyBot:
         
         try:
             # 加载分类提示词
-            with open(os.path.join(prompt_dir, "classify_prompt.txt"), "r", encoding="utf-8") as f:
+            with open(os.path.join(prompt_dir, "hongmacode/classify_prompt.txt"), "r", encoding="utf-8") as f:
                 self.classify_prompt = f.read()
                 logger.debug(f"已加载分类提示词，长度: {len(self.classify_prompt)} 字符")
             
             # 加载价格提示词
-            with open(os.path.join(prompt_dir, "price_prompt.txt"), "r", encoding="utf-8") as f:
+            with open(os.path.join(prompt_dir, "hongmacode/price_prompt.txt"), "r", encoding="utf-8") as f:
                 self.price_prompt = f.read()
                 logger.debug(f"已加载价格提示词，长度: {len(self.price_prompt)} 字符")
             
             # 加载技术提示词
-            with open(os.path.join(prompt_dir, "tech_prompt.txt"), "r", encoding="utf-8") as f:
+            with open(os.path.join(prompt_dir, "hongmacode/tech_prompt.txt"), "r", encoding="utf-8") as f:
                 self.tech_prompt = f.read()
                 logger.debug(f"已加载技术提示词，长度: {len(self.tech_prompt)} 字符")
             
             # 加载默认提示词
-            with open(os.path.join(prompt_dir, "default_prompt.txt"), "r", encoding="utf-8") as f:
+            with open(os.path.join(prompt_dir, "hongmacode/default_prompt.txt"), "r", encoding="utf-8") as f:
                 self.default_prompt = f.read()
                 logger.debug(f"已加载默认提示词，长度: {len(self.default_prompt)} 字符")
                 
