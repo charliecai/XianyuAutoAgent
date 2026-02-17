@@ -137,13 +137,19 @@ class XianyuApis:
             time.sleep(0.5)
             return self.hasLogin(retry_count + 1)
 
-    def get_token(self, device_id, retry_count=0):
+    def get_token(self, device_id, retry_count=0, login_attempted=False):
         if retry_count >= 2:  # 最多重试3次
+            if login_attempted:
+                # 已经尝试过重新登录但 token 仍失败，说明 Cookie 彻底失效，避免死循环
+                logger.error("重新登录后仍无法获取token，Cookie已完全失效")
+                logger.error("🔴 程序即将退出，请更新.env文件中的COOKIES_STR后重新启动")
+                sys.exit(1)
+
             logger.warning("获取token失败，尝试重新登陆")
             # 尝试通过hasLogin重新登录
             if self.hasLogin():
                 logger.info("重新登录成功，重新尝试获取token")
-                return self.get_token(device_id, 0)  # 重置重试次数
+                return self.get_token(device_id, 0, login_attempted=True)  # 标记已尝试登录，防止死循环
             else:
                 logger.error("重新登录失败，Cookie已失效")
                 logger.error("🔴 程序即将退出，请更新.env文件中的COOKIES_STR后重新启动")
@@ -209,8 +215,8 @@ class XianyuApis:
                                 # 同步更新到.env文件
                                 self.update_env_cookies()
                                 
-                                # 立即重试
-                                return self.get_token(device_id, 0)
+                                # 立即重试（手动输入新Cookie，重置所有计数）
+                                return self.get_token(device_id, 0, False)
                             except Exception as e:
                                 logger.error(f"Cookie解析失败: {e}")
                                 sys.exit(1)
@@ -224,18 +230,18 @@ class XianyuApis:
                         logger.debug("检测到Set-Cookie，更新cookie")  # 降级为DEBUG并简化
                         self.clear_duplicate_cookies()
                     time.sleep(0.5)
-                    return self.get_token(device_id, retry_count + 1)
+                    return self.get_token(device_id, retry_count + 1, login_attempted)
                 else:
                     logger.info("Token获取成功")
                     return res_json
             else:
                 logger.error(f"Token API返回格式异常: {res_json}")
-                return self.get_token(device_id, retry_count + 1)
-                
+                return self.get_token(device_id, retry_count + 1, login_attempted)
+
         except Exception as e:
             logger.error(f"Token API请求异常: {str(e)}")
             time.sleep(0.5)
-            return self.get_token(device_id, retry_count + 1)
+            return self.get_token(device_id, retry_count + 1, login_attempted)
 
     def get_item_info(self, item_id, retry_count=0):
         """获取商品信息，自动处理token失效的情况"""
