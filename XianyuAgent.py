@@ -32,13 +32,16 @@ class XianyuReplyBot:
         prompt_dir = "prompts"
         
         def load_prompt_content(name: str) -> str:
-            """尝试加载提示词文件"""
-            # 优先尝试加载 target.txt
-            target_path = os.path.join(prompt_dir, f"{name}.txt")
-            if os.path.exists(target_path):
-                file_path = target_path
+            """尝试加载提示词文件，优先从 hongmacode 子目录，否则从根目录"""
+            # 优先加载 hongmacode/target.txt
+            hongmacode_path = os.path.join(prompt_dir, "hongmacode", f"{name}.txt")
+            if os.path.exists(hongmacode_path):
+                file_path = hongmacode_path
+            # 其次加载 target.txt
+            elif os.path.exists(os.path.join(prompt_dir, f"{name}.txt")):
+                file_path = os.path.join(prompt_dir, f"{name}.txt")
+            # 最后加载 target_example.txt
             else:
-                # 尝试默认提示词 target_example.txt
                 file_path = os.path.join(prompt_dir, f"{name}_example.txt")
 
             with open(file_path, "r", encoding="utf-8") as f:
