@@ -5,9 +5,10 @@ import time
 import os
 import websockets
 from loguru import logger
-from dotenv import load_dotenv
+from dotenv import load_dotenv, set_key
 from XianyuApis import XianyuApis
 import sys
+import random
 
 
 from utils.xianyu_utils import generate_mid, generate_uuid, trans_cookies, generate_device_id, decrypt
@@ -53,6 +54,9 @@ class XianyuLive:
 
         # 人工接管关键词，从环境变量读取
         self.toggle_keywords = os.getenv("TOGGLE_KEYWORDS", "。")
+        
+        # 模拟人工输入配置
+        self.simulate_human_typing = os.getenv("SIMULATE_HUMAN_TYPING", "False").lower() == "true"
 
         # 商品信息刷新相关配置
         self.refresh_interval = int(os.getenv("REFRESH_INTERVAL", "86400"))  # 商品信息刷新间隔，默认24小时
@@ -397,6 +401,22 @@ class XianyuLive:
             )
         except Exception:
             return False
+    
+    def is_bracket_system_message(self, message):
+        """检查是否为带中括号的系统消息"""
+        try:
+            if not message or not isinstance(message, str):
+                return False
+            
+            clean_message = message.strip()
+            # 检查是否以 [ 开头，以 ] 结尾
+            if clean_message.startswith('[') and clean_message.endswith(']'):
+                logger.debug(f"检测到系统消息: {clean_message}")
+                return True
+            return False
+        except Exception as e:
+            logger.error(f"检查系统消息失败: {e}")
+            return False
 
     def check_toggle_keywords(self, message):
         """检查消息是否包含切换关键词"""
@@ -437,6 +457,59 @@ class XianyuLive:
         else:
             self.enter_manual_mode(chat_id)
             return "manual"
+    
+    def format_price(self, price):
+        """
+        处理逻辑：标准化价格（分转元）
+        """
+        try:
+            return round(float(price) / 100, 2)
+        except (ValueError, TypeError):
+            # 遇到 None 或脏数据，默认返回 0
+            return 0.0
+    
+    def build_item_description(self, item_info):
+        """构建商品描述"""
+        
+        # 处理 SKU 列表
+        clean_skus = []
+        raw_sku_list = item_info.get('skuList', [])
+        
+        for sku in raw_sku_list:
+            # 提取规格文本
+            specs = [p['valueText'] for p in sku.get('propertyList', []) if p.get('valueText')]
+            spec_text = " ".join(specs) if specs else "默认规格"
+            
+            clean_skus.append({
+                "spec": spec_text,
+                "price": self.format_price(sku.get('price', 0)),
+                "stock": sku.get('quantity', 0)
+            })
+
+        # 获取价格
+        valid_prices = [s['price'] for s in clean_skus if s['price'] > 0]
+        
+        if valid_prices:
+            min_price = min(valid_prices)
+            max_price = max(valid_prices)
+            if min_price == max_price:
+                price_display = f"¥{min_price}"
+            else:
+                price_display = f"¥{min_price} - ¥{max_price}" # 价格区间
+        else:
+            # 如果没有SKU价格，回退使用商品主价格
+            main_price = round(float(item_info.get('soldPrice', 0)), 2)
+            price_display = f"¥{main_price}"
+
+        summary = {
+            "title": item_info.get('title', ''),
+            "desc": item_info.get('desc', ''),
+            "price_range": price_display,
+            "total_stock": item_info.get('quantity', 0),
+            "sku_details": clean_skus
+        }
+
+        return json.dumps(summary, ensure_ascii=False)
 
     def get_chat_lock(self, chat_id):
         """
@@ -803,7 +876,23 @@ class XianyuLive:
                 logger.info(f"卖家人工回复 (会话: {chat_id}, 商品: {item_id}): {send_message}")
                 return
             
-            # 先获取商品信息（用于图片分析的上下文）
+            logger.info(f"用户: {send_user_name} (ID: {send_user_id}), 商品: {item_id}, 会话: {chat_id}, 消息: {send_message}")
+
+
+            # 如果当前会话处于人工接管模式，不进行自动回复
+            if self.is_manual_mode(chat_id):
+                logger.info(f"🔴 会话 {chat_id} 处于人工接管模式，跳过自动回复")
+                # 添加用户消息到上下文
+                self.context_manager.add_message_by_chat(chat_id, send_user_id, item_id, "user", send_message)
+                return
+            # 检查是否为带中括号的系统消息
+            if self.is_bracket_system_message(send_message):
+                logger.info(f"检测到系统消息：'{send_message}'，跳过自动回复")
+                return
+            if self.is_system_message(message):
+                logger.debug("系统消息，跳过处理")
+                return
+            # 从数据库中获取商品信息，如果不存在则从API获取并保存
             item_info = self.context_manager.get_item_info(item_id)
             if not item_info:
                 logger.info(f"从API获取商品信息: {item_id}")
@@ -818,7 +907,7 @@ class XianyuLive:
             else:
                 logger.info(f"从数据库获取商品信息: {item_id}")
 
-            item_description = f"{item_info['desc']};当前商品售卖价格为:{str(item_info['soldPrice'])}"
+            item_description = f"当前商品的信息如下：{self.build_item_description(item_info)}"
 
             # 如果有图片，使用视觉模型分析图片内容
             if send_image and os.getenv("VISION_MODEL_ENABLED", "true").lower() == "true":
@@ -833,18 +922,6 @@ class XianyuLive:
                     # 降级处理：仅记录图片链接
                     send_message = f"[图片]\n图片链接: {send_image}\n(图片分析失败，请查看原图)"
 
-            # 记录用户消息（包含图片分析结果）
-            logger.info(f"用户: {send_user_name} (ID: {send_user_id}), 商品: {item_id}, 会话: {chat_id}, 消息: {send_message[:100]}...")
-            # 添加用户消息到上下文
-            self.context_manager.add_message_by_chat(chat_id, send_user_id, item_id, "user", send_message)
-
-            # 如果当前会话处于人工接管模式，不进行自动回复
-            if self.is_manual_mode(chat_id):
-                logger.info(f"🔴 会话 {chat_id} 处于人工接管模式，跳过自动回复")
-                return
-            if self.is_system_message(message):
-                logger.debug("系统消息，跳过处理")
-                return
 
             # 获取完整的对话上下文
             context = self.context_manager.get_context_by_chat(chat_id)
@@ -854,6 +931,14 @@ class XianyuLive:
                 item_description,
                 context=context
             )
+            
+            # 检查是否需要回复
+            if bot_reply == "-":
+                logger.info(f"[无需回复] 用户 {send_user_name} 的消息被识别为无需回复类型")
+                return
+            
+            # 添加用户消息到上下文
+            self.context_manager.add_message_by_chat(chat_id, send_user_id, item_id, "user", send_message)
             
             # 检查是否为价格意图，如果是则增加议价次数
             if bot.last_intent == "price":
@@ -866,11 +951,19 @@ class XianyuLive:
             
             logger.info(f"机器人回复: {bot_reply}")
             
-            # 检查回复内容，如果包含"无需回复"则不发送消息
-            if "无需回复" not in bot_reply:
-                await self.send_msg(websocket, chat_id, send_user_id, bot_reply)
-            else:
-                logger.info(f"机器人回复包含'无需回复'，跳过发送消息: {bot_reply}")
+            # 模拟人工输入延迟
+            if self.simulate_human_typing:
+                # 基础延迟 0-1秒 + 每字 0.1-0.3秒
+                base_delay = random.uniform(0, 1)
+                typing_delay = len(bot_reply) * random.uniform(0.1, 0.3)
+                total_delay = base_delay + typing_delay
+                # 设置最大延迟上限，防止过长回复等待太久
+                total_delay = min(total_delay, 10.0)
+
+                logger.info(f"模拟人工输入，延迟发送 {total_delay:.2f} 秒...")
+                await asyncio.sleep(total_delay)
+
+            await self.send_msg(websocket, chat_id, send_user_id, bot_reply)
             
         except Exception as e:
             logger.error(f"处理消息时发生错误: {str(e)}")
@@ -1073,9 +1166,58 @@ class XianyuLive:
                     await asyncio.sleep(5)
 
 
+
+def check_and_complete_env():
+    """检查并补全关键环境变量"""
+    # 定义关键变量及其默认无效值（占位符）
+    critical_vars = {
+        "API_KEY": "默认使用通义千问,apikey通过百炼模型平台获取",
+        "COOKIES_STR": "your_cookies_here"
+    }
+    
+    env_path = ".env"
+    updated = False
+    
+    for key, placeholder in critical_vars.items():
+        curr_val = os.getenv(key)
+        
+        # 如果变量未设置，或者值等于占位符
+        if not curr_val or curr_val == placeholder:
+            logger.warning(f"配置项 [{key}] 未设置或为默认值，请输入")
+            while True:
+                val = input(f"请输入 {key}: ").strip()
+                if val:
+                    # 更新当前环境
+                    os.environ[key] = val
+                    
+                    # 尝试持久化到 .env
+                    try:
+                        # 如果没有.env文件，先创建
+                        if not os.path.exists(env_path):
+                            with open(env_path, 'w', encoding='utf-8') as f:
+                                pass # Create empty file
+                        
+                        set_key(env_path, key, val)
+                        updated = True
+                    except Exception as e:
+                        logger.warning(f"无法自动写入.env文件，请手动保存: {e}")
+                    break
+                else:
+                    print(f"{key} 不能为空，请重新输入")
+    
+    if updated:
+        logger.info("新的配置已保存/更新至 .env 文件中")
+
+
 if __name__ == '__main__':
     # 加载环境变量
-    load_dotenv()
+    if os.path.exists(".env"):
+        load_dotenv()
+        logger.info("已加载 .env 配置")
+    
+    if os.path.exists(".env.example"):
+        load_dotenv(".env.example")  # 不会覆盖已存在的变量
+        logger.info("已加载 .env.example 默认配置")
     
     # 配置日志级别
     log_level = os.getenv("LOG_LEVEL", "DEBUG").upper()
@@ -1086,6 +1228,9 @@ if __name__ == '__main__':
         format="<green>{time:YYYY-MM-DD HH:mm:ss.SSS}</green> | <level>{level: <8}</level> | <cyan>{name}</cyan>:<cyan>{function}</cyan>:<cyan>{line}</cyan> - <level>{message}</level>"
     )
     logger.info(f"日志级别设置为: {log_level}")
+    
+    # 交互式检查并补全配置
+    check_and_complete_env()
     
     cookies_str = os.getenv("COOKIES_STR")
     bot = XianyuReplyBot()
