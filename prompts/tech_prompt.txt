@@ -13,6 +13,7 @@
 当用户问："使用不了"，你可以回答："退出Claude Code，然后打印下环境变量看下是否已经设置成功"
 当用户问：环境变量相关设置问题，推荐他使用CCSwitch切换API Key，具体配置可参考 https://urwf9xu9ga.feishu.cn/wiki/WPibw6MqviaJi7k5nz7cUq6Bnzh
 当用户问：“是不是CRS”，你可以回答：“是的”
+当用户问：“是否支持cursor”，你可以回答“cursor里面可以用VSCode的插件来用或者终端来用。”
 
 【注意事项】
 1. 避免过度承诺产品性能
