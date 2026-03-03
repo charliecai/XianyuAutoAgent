@@ -3,6 +3,7 @@ import os
 import tempfile
 import pytest
 from pathlib import Path
+from unittest.mock import patch
 from account_config import (
     resolve_env_vars,
     _resolve_dict,
@@ -17,14 +18,13 @@ class TestResolveEnvVars:
 
     def test_simple_substitution(self):
         """Test simple environment variable substitution"""
-        os.environ["TEST_VAR"] = "test_value"
-        result = resolve_env_vars("${TEST_VAR}")
-        assert result == "test_value"
-        del os.environ["TEST_VAR"]
+        with patch.dict(os.environ, {"TEST_VAR": "test_value"}):
+            result = resolve_env_vars("${TEST_VAR}")
+            assert result == "test_value"
 
     def test_missing_var_raises_error(self):
         """Test that missing environment variable raises ValueError"""
-        with pytest.raises(ValueError, match="Environment variable 'NONEXISTENT_VAR' not found"):
+        with pytest.raises(ValueError, match="环境变量 NONEXISTENT_VAR 未定义"):
             resolve_env_vars("${NONEXISTENT_VAR}")
 
     def test_non_string_passthrough(self):
@@ -36,12 +36,9 @@ class TestResolveEnvVars:
 
     def test_mixed_string(self):
         """Test string with mixed content and env vars"""
-        os.environ["TEST_PREFIX"] = "prefix"
-        os.environ["TEST_SUFFIX"] = "suffix"
-        result = resolve_env_vars("${TEST_PREFIX}_middle_${TEST_SUFFIX}")
-        assert result == "prefix_middle_suffix"
-        del os.environ["TEST_PREFIX"]
-        del os.environ["TEST_SUFFIX"]
+        with patch.dict(os.environ, {"TEST_PREFIX": "prefix", "TEST_SUFFIX": "suffix"}):
+            result = resolve_env_vars("${TEST_PREFIX}_middle_${TEST_SUFFIX}")
+            assert result == "prefix_middle_suffix"
 
     def test_no_env_var_in_string(self):
         """Test string without env vars passes through"""
@@ -54,21 +51,20 @@ class TestResolveDict:
 
     def test_resolve_nested_dict(self):
         """Test resolving nested dictionary with env vars"""
-        os.environ["TEST_KEY"] = "resolved_value"
-        input_dict = {
-            "simple": "${TEST_KEY}",
-            "nested": {
-                "inner": "${TEST_KEY}",
-                "number": 42,
-            },
-            "list": ["${TEST_KEY}", "plain"],
-        }
-        result = _resolve_dict(input_dict)
-        assert result["simple"] == "resolved_value"
-        assert result["nested"]["inner"] == "resolved_value"
-        assert result["nested"]["number"] == 42
-        assert result["list"] == ["resolved_value", "plain"]
-        del os.environ["TEST_KEY"]
+        with patch.dict(os.environ, {"TEST_KEY": "resolved_value"}):
+            input_dict = {
+                "simple": "${TEST_KEY}",
+                "nested": {
+                    "inner": "${TEST_KEY}",
+                    "number": 42,
+                },
+                "list": ["${TEST_KEY}", "plain"],
+            }
+            result = _resolve_dict(input_dict)
+            assert result["simple"] == "resolved_value"
+            assert result["nested"]["inner"] == "resolved_value"
+            assert result["nested"]["number"] == 42
+            assert result["list"] == ["resolved_value", "plain"]
 
 
 class TestLoadAccountsConfig:
@@ -101,10 +97,8 @@ accounts:
 
     def test_env_var_resolution(self):
         """Test environment variable resolution in config"""
-        os.environ["TEST_COOKIES"] = "resolved_cookies"
-        os.environ["TEST_API_KEY"] = "resolved_api_key"
-
-        config_content = """
+        with patch.dict(os.environ, {"TEST_COOKIES": "resolved_cookies", "TEST_API_KEY": "resolved_api_key"}):
+            config_content = """
 defaults:
   api_key: ${TEST_API_KEY}
 
@@ -112,18 +106,16 @@ accounts:
   - id: account1
     cookies_str: ${TEST_COOKIES}
 """
-        with tempfile.NamedTemporaryFile(mode='w', suffix='.yaml', delete=False) as f:
-            f.write(config_content)
-            config_path = f.name
+            with tempfile.NamedTemporaryFile(mode='w', suffix='.yaml', delete=False) as f:
+                f.write(config_content)
+                config_path = f.name
 
-        try:
-            app_config = load_accounts_config(config_path)
-            assert app_config.accounts[0].cookies_str == "resolved_cookies"
-            assert app_config.accounts[0].api_key == "resolved_api_key"
-        finally:
-            os.unlink(config_path)
-            del os.environ["TEST_COOKIES"]
-            del os.environ["TEST_API_KEY"]
+            try:
+                app_config = load_accounts_config(config_path)
+                assert app_config.accounts[0].cookies_str == "resolved_cookies"
+                assert app_config.accounts[0].api_key == "resolved_api_key"
+            finally:
+                os.unlink(config_path)
 
     def test_account_overrides_defaults(self):
         """Test that account-specific values override defaults"""
@@ -249,7 +241,8 @@ health_check:
 
     def test_cookie_env_key_extraction(self):
         """Test cookie_env_key extraction from raw ${VAR} pattern"""
-        config_content = """
+        with patch.dict(os.environ, {"XIANYU_COOKIES_ACCOUNT1": "actual_cookie_value"}):
+            config_content = """
 defaults:
   api_key: default_key
 
@@ -257,22 +250,19 @@ accounts:
   - id: account1
     cookies_str: ${XIANYU_COOKIES_ACCOUNT1}
 """
-        os.environ["XIANYU_COOKIES_ACCOUNT1"] = "actual_cookie_value"
+            with tempfile.NamedTemporaryFile(mode='w', suffix='.yaml', delete=False) as f:
+                f.write(config_content)
+                config_path = f.name
 
-        with tempfile.NamedTemporaryFile(mode='w', suffix='.yaml', delete=False) as f:
-            f.write(config_content)
-            config_path = f.name
-
-        try:
-            app_config = load_accounts_config(config_path)
-            account = app_config.accounts[0]
-            # cookie_env_key should be extracted before resolution
-            assert account.cookie_env_key == "XIANYU_COOKIES_ACCOUNT1"
-            # cookies_str should be resolved
-            assert account.cookies_str == "actual_cookie_value"
-        finally:
-            os.unlink(config_path)
-            del os.environ["XIANYU_COOKIES_ACCOUNT1"]
+            try:
+                app_config = load_accounts_config(config_path)
+                account = app_config.accounts[0]
+                # cookie_env_key should be extracted before resolution
+                assert account.cookie_env_key == "XIANYU_COOKIES_ACCOUNT1"
+                # cookies_str should be resolved
+                assert account.cookies_str == "actual_cookie_value"
+            finally:
+                os.unlink(config_path)
 
     def test_cookie_env_key_none_for_plain_string(self):
         """Test cookie_env_key is None when cookies_str is plain string"""

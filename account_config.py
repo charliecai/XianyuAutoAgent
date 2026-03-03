@@ -28,13 +28,13 @@ def resolve_env_vars(value: Any) -> Any:
     if not isinstance(value, str):
         return value
 
-    # Pattern to match ${VAR_NAME}
-    pattern = r'\$\{([^}]+)\}'
+    # Pattern to match ${VAR_NAME} - only valid env var names (alphanumeric + underscore)
+    pattern = r'\$\{(\w+)\}'
 
     def replacer(match):
         var_name = match.group(1)
         if var_name not in os.environ:
-            raise ValueError(f"Environment variable '{var_name}' not found")
+            raise ValueError(f"环境变量 {var_name} 未定义")
         return os.environ[var_name]
 
     return re.sub(pattern, replacer, value)
@@ -144,7 +144,7 @@ def load_accounts_config(config_path: str) -> AppConfig:
         cookie_env_key = None
         cookies_str_raw = account_data.get('cookies_str')
         if isinstance(cookies_str_raw, str):
-            match = re.match(r'^\$\{([^}]+)\}$', cookies_str_raw)
+            match = re.match(r'^\$\{(\w+)\}$', cookies_str_raw)
             if match:
                 cookie_env_key = match.group(1)
 
