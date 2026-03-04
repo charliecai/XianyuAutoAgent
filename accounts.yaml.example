@@ -1,0 +1,51 @@
+# Multi-account configuration for XianyuAutoAgent
+# Copy this file to accounts.yaml and fill in your settings.
+# Sensitive values (API keys, cookies) should use ${ENV_VAR} syntax
+# and be defined in .env file.
+
+# Global defaults (shared by all accounts, can be overridden per-account)
+defaults:
+  model_base_url: "${MODEL_BASE_URL}"
+  model_name: "qwen-max"
+  api_key: "${API_KEY}"
+  heartbeat_interval: 15
+  heartbeat_timeout: 5
+  token_refresh_interval: 3600
+  token_retry_interval: 300
+  message_expire_time: 300
+  manual_mode_timeout: 3600
+  toggle_keywords: "。"
+  simulate_human_typing: false
+  max_history: 100
+  message_merge_delay: 1.0
+  refresh_interval: 86400
+
+  # Vision model config
+  vision_model_enabled: true
+  vision_model_name: "Qwen/Qwen3-VL-30B-A3B-Instruct"
+  vision_model_base_url: "${MODEL_BASE_URL}"
+  vision_api_key: "${API_KEY}"
+  vision_max_tokens: 1000
+  vision_temperature: 0.2
+
+# Health check HTTP server
+health_check:
+  enabled: true
+  port: 8080
+
+# Account list
+accounts:
+  - id: "shop1"                      # Unique ID (used for logs and data directory)
+    name: "我的店铺"                   # Display name
+    cookies_str: "${SHOP1_COOKIES}"   # Reference .env variable
+    enabled: true
+    # Optional overrides:
+    # prompts_dir: "prompts/shop1"    # Account-specific prompts
+    # model_name: "other-model"
+
+  # Uncomment to add more accounts:
+  # - id: "shop2"
+  #   name: "第二个店铺"
+  #   cookies_str: "${SHOP2_COOKIES}"
+  #   enabled: true
+  #   prompts_dir: "prompts/shop2"
