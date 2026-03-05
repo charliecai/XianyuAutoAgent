@@ -18,76 +18,107 @@ from openai import OpenAI
 
 
 class XianyuLive:
-    def __init__(self, cookies_str):
-        self.xianyu = XianyuApis()
+    def __init__(self, account_config, bot, status_registry=None):
+        """初始化 XianyuLive 实例。
+
+        Args:
+            account_config: AccountConfig 数据类实例，包含账号的所有配置。
+            bot: XianyuReplyBot 实例，用于生成自动回复。
+            status_registry: 可选的 AccountStatusRegistry 实例，用于上报连接状态。
+        """
+        # 账号基本信息
+        self.account_id = account_config.id
+        self.account_name = account_config.name
+        self.bot = bot
+        self.status_registry = status_registry
+
+        # Cookies 和 API 客户端
+        self.cookies_str = account_config.cookies_str
+        self.xianyu = XianyuApis(
+            cookies=None,
+            account_id=self.account_id,
+            cookie_env_key=account_config.cookie_env_key,
+        )
         self.base_url = 'wss://wss-goofish.dingtalk.com/'
-        self.cookies_str = cookies_str
-        self.cookies = trans_cookies(cookies_str)
-        self.xianyu.session.cookies.update(self.cookies)  # 直接使用 session.cookies.update
+        self.cookies = trans_cookies(self.cookies_str)
+        self.xianyu.session.cookies.update(self.cookies)
         self.myid = self.cookies['unb']
         self.device_id = generate_device_id(self.myid)
-        self.context_manager = ChatContextManager()
-        
+
+        # 数据库（按账号隔离）
+        self.context_manager = ChatContextManager(
+            max_history=account_config.max_history,
+            db_path=f"data/{self.account_id}/chat_history.db",
+        )
+
         # 心跳相关配置
-        self.heartbeat_interval = int(os.getenv("HEARTBEAT_INTERVAL", "15"))  # 心跳间隔，默认15秒
-        self.heartbeat_timeout = int(os.getenv("HEARTBEAT_TIMEOUT", "5"))     # 心跳超时，默认5秒
+        self.heartbeat_interval = account_config.heartbeat_interval
+        self.heartbeat_timeout = account_config.heartbeat_timeout
         self.last_heartbeat_time = 0
         self.last_heartbeat_response = 0
         self.heartbeat_task = None
         self.ws = None
-        
+
         # Token刷新相关配置
-        self.token_refresh_interval = int(os.getenv("TOKEN_REFRESH_INTERVAL", "3600"))  # Token刷新间隔，默认1小时
-        self.token_retry_interval = int(os.getenv("TOKEN_RETRY_INTERVAL", "300"))       # Token重试间隔，默认5分钟
+        self.token_refresh_interval = account_config.token_refresh_interval
+        self.token_retry_interval = account_config.token_retry_interval
         self.last_token_refresh_time = 0
         self.current_token = None
         self.token_refresh_task = None
         self.connection_restart_flag = False  # 连接重启标志
-        
-        # 人工接管相关配置
-        self.manual_mode_conversations = set()  # 存储处于人工接管模式的会话ID
-        self.manual_mode_timeout = int(os.getenv("MANUAL_MODE_TIMEOUT", "3600"))  # 人工接管超时时间，默认1小时
-        self.manual_mode_timestamps = {}  # 记录进入人工模式的时间
-        
-        # 消息过期时间配置（从环境变量读取秒数，转换为毫秒用于内部计算）
-        self.message_expire_time = int(os.getenv("MESSAGE_EXPIRE_TIME", "300")) * 1000  # 消息过期时间，默认300秒（5分钟）
 
-        # 人工接管关键词，从环境变量读取
-        self.toggle_keywords = os.getenv("TOGGLE_KEYWORDS", "。")
-        
+        # 人工接管相关配置
+        self.manual_mode_conversations = set()
+        self.manual_mode_timeout = account_config.manual_mode_timeout
+        self.manual_mode_timestamps = {}
+
+        # 消息过期时间配置（转换为毫秒用于内部计算）
+        self.message_expire_time = account_config.message_expire_time * 1000
+
+        # 人工接管关键词
+        self.toggle_keywords = account_config.toggle_keywords
+
         # 模拟人工输入配置
-        self.simulate_human_typing = os.getenv("SIMULATE_HUMAN_TYPING", "False").lower() == "true"
+        self.simulate_human_typing = account_config.simulate_human_typing
 
         # 商品信息刷新相关配置
-        self.refresh_interval = int(os.getenv("REFRESH_INTERVAL", "86400"))  # 商品信息刷新间隔，默认24小时
+        self.refresh_interval = account_config.refresh_interval
         self.last_refresh_time = 0
         self.item_refresh_task = None
 
         # 消息合并相关配置
-        self.message_merge_delay = float(os.getenv("MESSAGE_MERGE_DELAY", "1.0"))  # 消息合并延迟时间，默认1秒
+        self.message_merge_delay = account_config.message_merge_delay
         self.chat_locks = {}  # 每个chat_id的处理锁 {chat_id: asyncio.Lock}
-        self.pending_messages = {}  # 每个chat_id的待处理消息队列 {chat_id: {'messages': [], 'last_activity': timestamp, 'task': Task}}
+        self.pending_messages = {}  # 每个chat_id的待处理消息队列
         self.typing_status = {}  # 每个chat_id的用户输入状态 {chat_id: bool}
+
+        # 视觉模型配置
+        self.vision_model_enabled = account_config.vision_model_enabled
+        self.vision_model_name = account_config.vision_model_name
+        self.vision_model_base_url = account_config.vision_model_base_url
+        self.vision_api_key = account_config.vision_api_key or account_config.api_key
+        self.vision_max_tokens = account_config.vision_max_tokens
+        self.vision_temperature = account_config.vision_temperature
 
     async def refresh_token(self):
         """刷新token"""
         try:
-            logger.info("开始刷新token...")
-            
+            logger.info(f"[{self.account_id}] 开始刷新token...")
+
             # 获取新token（如果Cookie失效，get_token会直接退出程序）
             token_result = self.xianyu.get_token(self.device_id)
             if 'data' in token_result and 'accessToken' in token_result['data']:
                 new_token = token_result['data']['accessToken']
                 self.current_token = new_token
                 self.last_token_refresh_time = time.time()
-                logger.info("Token刷新成功")
+                logger.info(f"[{self.account_id}] Token刷新成功")
                 return new_token
             else:
-                logger.error(f"Token刷新失败: {token_result}")
+                logger.error(f"[{self.account_id}] Token刷新失败: {token_result}")
                 return None
-                
+
         except Exception as e:
-            logger.error(f"Token刷新异常: {str(e)}")
+            logger.error(f"[{self.account_id}] Token刷新异常: {str(e)}")
             return None
 
     async def token_refresh_loop(self):
@@ -98,11 +129,11 @@ class XianyuLive:
                 
                 # 检查是否需要刷新token
                 if current_time - self.last_token_refresh_time >= self.token_refresh_interval:
-                    logger.info("Token即将过期，准备刷新...")
-                    
+                    logger.info(f"[{self.account_id}] Token即将过期，准备刷新...")
+
                     new_token = await self.refresh_token()
                     if new_token:
-                        logger.info("Token刷新成功，准备重新建立连接...")
+                        logger.info(f"[{self.account_id}] Token刷新成功，准备重新建立连接...")
                         # 设置连接重启标志
                         self.connection_restart_flag = True
                         # 关闭当前WebSocket连接，触发重连
@@ -110,7 +141,7 @@ class XianyuLive:
                             await self.ws.close()
                         break
                     else:
-                        logger.error("Token刷新失败，将在{}分钟后重试".format(self.token_retry_interval // 60))
+                        logger.error(f"[{self.account_id}] Token刷新失败，将在{self.token_retry_interval // 60}分钟后重试")
                         await asyncio.sleep(self.token_retry_interval)  # 使用配置的重试间隔
                         continue
                 
@@ -118,7 +149,7 @@ class XianyuLive:
                 await asyncio.sleep(60)
                 
             except Exception as e:
-                logger.error(f"Token刷新循环出错: {e}")
+                logger.error(f"[{self.account_id}] Token刷新循环出错: {e}")
                 await asyncio.sleep(60)
 
     async def refresh_all_items(self):
@@ -132,10 +163,10 @@ class XianyuLive:
             item_ids = self.context_manager.get_all_item_ids()
 
             if not item_ids:
-                logger.info("数据库中没有商品信息，跳过刷新")
+                logger.info(f"[{self.account_id}] 数据库中没有商品信息，跳过刷新")
                 return
 
-            logger.info(f"开始刷新商品信息，共 {len(item_ids)} 个商品")
+            logger.info(f"[{self.account_id}] 开始刷新商品信息，共 {len(item_ids)} 个商品")
             success_count = 0
             fail_count = 0
 
@@ -149,23 +180,23 @@ class XianyuLive:
                         # 更新数据库中的商品信息
                         self.context_manager.save_item_info(item_id, item_info)
                         success_count += 1
-                        logger.debug(f"商品 {item_id} 信息刷新成功")
+                        logger.debug(f"[{self.account_id}] 商品 {item_id} 信息刷新成功")
                     else:
                         fail_count += 1
-                        logger.warning(f"商品 {item_id} 信息刷新失败: {api_result}")
+                        logger.warning(f"[{self.account_id}] 商品 {item_id} 信息刷新失败: {api_result}")
 
                     # 添加延迟，避免API请求过快被限流
                     await asyncio.sleep(0.5)
 
                 except Exception as e:
                     fail_count += 1
-                    logger.error(f"刷新商品 {item_id} 信息时发生错误: {e}")
+                    logger.error(f"[{self.account_id}] 刷新商品 {item_id} 信息时发生错误: {e}")
                     continue
 
-            logger.info(f"商品信息刷新完成，成功: {success_count}，失败: {fail_count}")
+            logger.info(f"[{self.account_id}] 商品信息刷新完成，成功: {success_count}，失败: {fail_count}")
 
         except Exception as e:
-            logger.error(f"刷新所有商品信息时发生错误: {e}")
+            logger.error(f"[{self.account_id}] 刷新所有商品信息时发生错误: {e}")
 
     async def item_refresh_loop(self):
         """
@@ -177,16 +208,16 @@ class XianyuLive:
 
                 # 检查是否需要刷新商品信息
                 if current_time - self.last_refresh_time >= self.refresh_interval:
-                    logger.info("开始定时刷新商品信息...")
+                    logger.info(f"[{self.account_id}] 开始定时刷新商品信息...")
                     await self.refresh_all_items()
                     self.last_refresh_time = time.time()
-                    logger.info(f"下次刷新时间: {self.refresh_interval / 3600:.1f} 小时后")
+                    logger.info(f"[{self.account_id}] 下次刷新时间: {self.refresh_interval / 3600:.1f} 小时后")
 
                 # 每分钟检查一次
                 await asyncio.sleep(60)
 
             except Exception as e:
-                logger.error(f"商品刷新循环出错: {e}")
+                logger.error(f"[{self.account_id}] 商品刷新循环出错: {e}")
                 await asyncio.sleep(60)
 
     async def analyze_image(self, image_url: str, item_desc: str, user_message: str) -> str:
@@ -203,8 +234,8 @@ class XianyuLive:
         """
         try:
             vision_client = OpenAI(
-                api_key=os.getenv("VISION_API_KEY", os.getenv("API_KEY")),
-                base_url=os.getenv("VISION_MODEL_BASE_URL", "https://api.siliconflow.cn/v1")
+                api_key=self.vision_api_key,
+                base_url=self.vision_model_base_url
             )
 
             system_prompt = f"""你是闲鱼客服助手的图片分析模块。当前商品：{item_desc}
@@ -223,10 +254,10 @@ class XianyuLive:
 
 注意：请务必完整提取图片中的所有文字信息，不要省略任何内容。"""
 
-            logger.debug(f"开始调用视觉模型分析图片: {image_url}")
+            logger.debug(f"[{self.account_id}] 开始调用视觉模型分析图片: {image_url}")
 
             response = vision_client.chat.completions.create(
-                model=os.getenv("VISION_MODEL_NAME", "Qwen/Qwen3-VL-30B-A3B-Instruct"),
+                model=self.vision_model_name,
                 messages=[
                     {
                         "role": "user",
@@ -242,16 +273,16 @@ class XianyuLive:
                         ]
                     }
                 ],
-                max_tokens=int(os.getenv("VISION_MAX_TOKENS", "1000")),
-                temperature=float(os.getenv("VISION_TEMPERATURE", "0.2"))
+                max_tokens=self.vision_max_tokens,
+                temperature=self.vision_temperature
             )
 
             image_description = response.choices[0].message.content
-            logger.debug(f"视觉模型分析完成，描述长度: {len(image_description)} 字符")
+            logger.debug(f"[{self.account_id}] 视觉模型分析完成，描述长度: {len(image_description)} 字符")
             return image_description
 
         except Exception as e:
-            logger.error(f"视觉模型调用失败: {e}")
+            logger.error(f"[{self.account_id}] 视觉模型调用失败: {e}")
             raise
 
     async def send_msg(self, ws, cid, toid, text):
@@ -303,11 +334,11 @@ class XianyuLive:
     async def init(self, ws):
         # 如果没有token或者token过期，获取新token
         if not self.current_token or (time.time() - self.last_token_refresh_time) >= self.token_refresh_interval:
-            logger.info("获取初始token...")
+            logger.info(f"[{self.account_id}] 获取初始token...")
             await self.refresh_token()
         
         if not self.current_token:
-            logger.error("无法获取有效token，初始化失败")
+            logger.error(f"[{self.account_id}] 无法获取有效token，初始化失败")
             raise Exception("Token获取失败")
             
         msg = {
@@ -331,7 +362,7 @@ class XianyuLive:
             {"pipeline": "sync", "tooLong2Tag": "PNM,1", "channel": "sync", "topic": "sync", "highPts": 0,
              "pts": int(time.time() * 1000) * 1000, "seq": 0, "timestamp": int(time.time() * 1000)}]}
         await ws.send(json.dumps(msg))
-        logger.info('连接注册完成')
+        logger.info(f'[{self.account_id}] 连接注册完成')
 
     def is_chat_message(self, message):
         """判断是否为用户聊天消息"""
@@ -383,10 +414,10 @@ class XianyuLive:
                 # Extract chat_id and mark as typing
                 chat_id = message["1"][0]["1"].split('@')[0]
                 self.typing_status[chat_id] = True
-                logger.debug(f"会话 {chat_id} 用户正在输入")
+                logger.debug(f"[{self.account_id}] 会话 {chat_id} 用户正在输入")
                 return True
         except Exception as e:
-            logger.debug(f"检测输入状态失败: {e}")
+            logger.debug(f"[{self.account_id}] 检测输入状态失败: {e}")
         return False
 
     def is_system_message(self, message):
@@ -411,11 +442,11 @@ class XianyuLive:
             clean_message = message.strip()
             # 检查是否以 [ 开头，以 ] 结尾
             if clean_message.startswith('[') and clean_message.endswith(']'):
-                logger.debug(f"检测到系统消息: {clean_message}")
+                logger.debug(f"[{self.account_id}] 检测到系统消息: {clean_message}")
                 return True
             return False
         except Exception as e:
-            logger.error(f"检查系统消息失败: {e}")
+            logger.error(f"[{self.account_id}] 检查系统消息失败: {e}")
             return False
 
     def check_toggle_keywords(self, message):
@@ -555,7 +586,7 @@ class XianyuLive:
         # Cancel previous delayed task if exists
         if self.pending_messages[chat_id]['task']:
             self.pending_messages[chat_id]['task'].cancel()
-            logger.debug(f"会话 {chat_id} 收到新消息，重置延迟计时器")
+            logger.debug(f"[{self.account_id}] 会话 {chat_id} 收到新消息，重置延迟计时器")
 
         # Create new delayed processing task
         task = asyncio.create_task(
@@ -589,19 +620,19 @@ class XianyuLive:
 
                 # If user is still typing, continue waiting
                 if self.typing_status.get(chat_id, False):
-                    logger.debug(f"会话 {chat_id} 用户正在输入，继续等待...")
+                    logger.debug(f"[{self.account_id}] 会话 {chat_id} 用户正在输入，继续等待...")
                     # Reset typing status to detect next typing event
                     self.typing_status[chat_id] = False
                     continue
 
                 # If enough time has passed since last activity, start processing
                 if (current_time - last_activity) >= self.message_merge_delay:
-                    logger.info(f"会话 {chat_id} 延迟时间到期，开始处理消息")
+                    logger.info(f"[{self.account_id}] 会话 {chat_id} 延迟时间到期，开始处理消息")
                     break
 
         except asyncio.CancelledError:
             # Task was cancelled (new message arrived)
-            logger.debug(f"会话 {chat_id} 延迟任务被取消（有新消息到达）")
+            logger.debug(f"[{self.account_id}] 会话 {chat_id} 延迟任务被取消（有新消息到达）")
             return
 
         # Use lock to ensure serial processing per chat_id
@@ -627,7 +658,7 @@ class XianyuLive:
         if not messages:
             return
 
-        logger.info(f"开始处理会话 {chat_id} 的 {len(messages)} 条合并消息")
+        logger.info(f"[{self.account_id}] 开始处理会话 {chat_id} 的 {len(messages)} 条合并消息")
 
         try:
             # Process the last message (most recent)
@@ -642,7 +673,7 @@ class XianyuLive:
             self.pending_messages.pop(chat_id, None)
             # Clear typing status
             self.typing_status.pop(chat_id, None)
-            logger.debug(f"会话 {chat_id} 消息处理完成，清理队列")
+            logger.debug(f"[{self.account_id}] 会话 {chat_id} 消息处理完成，清理队列")
 
     async def handle_message(self, message_data, websocket):
         """
@@ -685,7 +716,7 @@ class XianyuLive:
             # Decrypt message
             sync_data = message_data["body"]["syncPushPackage"]["data"][0]
             if "data" not in sync_data:
-                logger.debug("同步包中无data字段")
+                logger.debug(f"[{self.account_id}] 同步包中无data字段")
                 return
 
             try:
@@ -697,9 +728,9 @@ class XianyuLive:
                 except Exception as e:
                     decrypted_data = decrypt(data)
                     message = json.loads(decrypted_data)
-                    logger.debug(f"解密数据：{message}")
+                    logger.debug(f"[{self.account_id}] 解密数据：{message}")
             except Exception as e:
-                logger.error(f"消息解密失败: {e}")
+                logger.error(f"[{self.account_id}] 消息解密失败: {e}")
                 return
 
             # Filter: system order messages
@@ -707,7 +738,7 @@ class XianyuLive:
                 if message['3']['redReminder'] in ['等待买家付款', '交易关闭', '等待卖家发货']:
                     user_id = message['1'].split('@')[0]
                     user_url = f'https://www.goofish.com/personal?userId={user_id}'
-                    logger.info(f'{message["3"]["redReminder"]}: {user_url}')
+                    logger.info(f'[{self.account_id}] {message["3"]["redReminder"]}: {user_url}')
                     return
             except:
                 pass
@@ -718,22 +749,22 @@ class XianyuLive:
 
             # Filter: non-chat messages
             if not self.is_chat_message(message):
-                logger.debug("其他非聊天消息")
+                logger.debug(f"[{self.account_id}] 其他非聊天消息")
                 return
 
             # Extract chat_id for scheduling
             try:
                 chat_id = message["1"]["2"].split('@')[0]
             except Exception as e:
-                logger.error(f"无法提取chat_id: {e}")
+                logger.error(f"[{self.account_id}] 无法提取chat_id: {e}")
                 return
 
             # Schedule message processing with delay and merging
             await self.schedule_message_processing(chat_id, message_data, websocket)
 
         except Exception as e:
-            logger.error(f"消息调度失败: {str(e)}")
-            logger.debug(f"原始消息: {message_data}")
+            logger.error(f"[{self.account_id}] 消息调度失败: {str(e)}")
+            logger.debug(f"[{self.account_id}] 原始消息: {message_data}")
 
     async def handle_message_original(self, message_data, websocket):
         """处理所有类型的消息（原始完整逻辑）"""
@@ -769,7 +800,7 @@ class XianyuLive:
             
             # 检查是否有必要的字段
             if "data" not in sync_data:
-                logger.debug("同步包中无data字段")
+                logger.debug(f"[{self.account_id}] 同步包中无data字段")
                 return
 
             # 解密数据
@@ -784,9 +815,9 @@ class XianyuLive:
                     # logger.info(f'加密数据: {data}')
                     decrypted_data = decrypt(data)
                     message = json.loads(decrypted_data)
-                    logger.debug(f"解密数据：{message}", )
+                    logger.debug(f"[{self.account_id}] 解密数据：{message}", )
             except Exception as e:
-                logger.error(f"消息解密失败: {e}")
+                logger.error(f"[{self.account_id}] 消息解密失败: {e}")
                 return
 
             try:
@@ -794,17 +825,17 @@ class XianyuLive:
                 if message['3']['redReminder'] == '等待买家付款':
                     user_id = message['1'].split('@')[0]
                     user_url = f'https://www.goofish.com/personal?userId={user_id}'
-                    logger.info(f'等待买家 {user_url} 付款')
+                    logger.info(f'[{self.account_id}] 等待买家 {user_url} 付款')
                     return
                 elif message['3']['redReminder'] == '交易关闭':
                     user_id = message['1'].split('@')[0]
                     user_url = f'https://www.goofish.com/personal?userId={user_id}'
-                    logger.info(f'买家 {user_url} 交易关闭')
+                    logger.info(f'[{self.account_id}] 买家 {user_url} 交易关闭')
                     return
                 elif message['3']['redReminder'] == '等待卖家发货':
                     user_id = message['1'].split('@')[0]
                     user_url = f'https://www.goofish.com/personal?userId={user_id}'
-                    logger.info(f'交易成功 {user_url} 等待卖家发货')
+                    logger.info(f'[{self.account_id}] 交易成功 {user_url} 等待卖家发货')
                     return
 
             except:
@@ -812,11 +843,11 @@ class XianyuLive:
 
             # 判断消息类型
             if self.is_typing_status(message):
-                logger.debug("用户正在输入")
+                logger.debug(f"[{self.account_id}] 用户正在输入")
                 return
             elif not self.is_chat_message(message):
-                logger.debug("其他非聊天消息")
-                logger.debug(f"原始消息: {message}")
+                logger.debug(f"[{self.account_id}] 其他非聊天消息")
+                logger.debug(f"[{self.account_id}] 原始消息: {message}")
                 return
 
             # 处理聊天消息
@@ -836,17 +867,17 @@ class XianyuLive:
                     # 提取图片URL
                     if "image" in image_data and "pics" in image_data["image"] and len(image_data["image"]["pics"]) > 0:
                         send_image = image_data["image"]["pics"][0]["url"]
-                        logger.info(f"解析到图片URL: {send_image}")
+                        logger.info(f"[{self.account_id}] 解析到图片URL: {send_image}")
                     else:
-                        logger.warning("图片消息中未找到有效的图片URL")
+                        logger.warning(f"[{self.account_id}] 图片消息中未找到有效的图片URL")
                 except (KeyError, json.JSONDecodeError) as e:
-                    logger.error(f"解析图片消息失败: {e}")
+                    logger.error(f"[{self.account_id}] 解析图片消息失败: {e}")
                 except Exception as e:
-                    logger.error(f"处理图片消息时发生错误: {e}")
+                    logger.error(f"[{self.account_id}] 处理图片消息时发生错误: {e}")
             
             # 时效性验证（过滤5分钟前消息）
             if (time.time() * 1000 - create_time) > self.message_expire_time:
-                logger.debug("过期消息丢弃")
+                logger.debug(f"[{self.account_id}] 过期消息丢弃")
                 return
                 
             # 获取商品ID和会话ID
@@ -855,70 +886,70 @@ class XianyuLive:
             chat_id = message["1"]["2"].split('@')[0]
             
             if not item_id:
-                logger.warning("无法获取商品ID")
+                logger.warning(f"[{self.account_id}] 无法获取商品ID")
                 return
 
             # 检查是否为卖家（自己）发送的控制命令
             if send_user_id == self.myid:
-                logger.debug("检测到卖家消息，检查是否为控制命令")
+                logger.debug(f"[{self.account_id}] 检测到卖家消息，检查是否为控制命令")
                 
                 # 检查切换命令
                 if self.check_toggle_keywords(send_message):
                     mode = self.toggle_manual_mode(chat_id)
                     if mode == "manual":
-                        logger.info(f"🔴 已接管会话 {chat_id} (商品: {item_id})")
+                        logger.info(f"[{self.account_id}] 🔴 已接管会话 {chat_id} (商品: {item_id})")
                     else:
-                        logger.info(f"🟢 已恢复会话 {chat_id} 的自动回复 (商品: {item_id})")
+                        logger.info(f"[{self.account_id}] 🟢 已恢复会话 {chat_id} 的自动回复 (商品: {item_id})")
                     return
                 
                 # 记录卖家人工回复
                 self.context_manager.add_message_by_chat(chat_id, self.myid, item_id, "assistant", send_message)
-                logger.info(f"卖家人工回复 (会话: {chat_id}, 商品: {item_id}): {send_message}")
+                logger.info(f"[{self.account_id}] 卖家人工回复 (会话: {chat_id}, 商品: {item_id}): {send_message}")
                 return
             
-            logger.info(f"用户: {send_user_name} (ID: {send_user_id}), 商品: {item_id}, 会话: {chat_id}, 消息: {send_message}")
+            logger.info(f"[{self.account_id}] 用户: {send_user_name} (ID: {send_user_id}), 商品: {item_id}, 会话: {chat_id}, 消息: {send_message}")
 
 
             # 如果当前会话处于人工接管模式，不进行自动回复
             if self.is_manual_mode(chat_id):
-                logger.info(f"🔴 会话 {chat_id} 处于人工接管模式，跳过自动回复")
+                logger.info(f"[{self.account_id}] 🔴 会话 {chat_id} 处于人工接管模式，跳过自动回复")
                 # 添加用户消息到上下文
                 self.context_manager.add_message_by_chat(chat_id, send_user_id, item_id, "user", send_message)
                 return
             # 检查是否为带中括号的系统消息
             if self.is_bracket_system_message(send_message):
-                logger.info(f"检测到系统消息：'{send_message}'，跳过自动回复")
+                logger.info(f"[{self.account_id}] 检测到系统消息：'{send_message}'，跳过自动回复")
                 return
             if self.is_system_message(message):
-                logger.debug("系统消息，跳过处理")
+                logger.debug(f"[{self.account_id}] 系统消息，跳过处理")
                 return
             # 从数据库中获取商品信息，如果不存在则从API获取并保存
             item_info = self.context_manager.get_item_info(item_id)
             if not item_info:
-                logger.info(f"从API获取商品信息: {item_id}")
+                logger.info(f"[{self.account_id}] 从API获取商品信息: {item_id}")
                 api_result = self.xianyu.get_item_info(item_id)
                 if 'data' in api_result and 'itemDO' in api_result['data']:
                     item_info = api_result['data']['itemDO']
                     # 保存商品信息到数据库
                     self.context_manager.save_item_info(item_id, item_info)
                 else:
-                    logger.warning(f"获取商品信息失败: {api_result}")
+                    logger.warning(f"[{self.account_id}] 获取商品信息失败: {api_result}")
                     return
             else:
-                logger.info(f"从数据库获取商品信息: {item_id}")
+                logger.info(f"[{self.account_id}] 从数据库获取商品信息: {item_id}")
 
             item_description = f"当前商品的信息如下：{self.build_item_description(item_info)}"
 
             # 如果有图片，使用视觉模型分析图片内容
-            if send_image and os.getenv("VISION_MODEL_ENABLED", "true").lower() == "true":
+            if send_image and self.vision_model_enabled:
                 try:
-                    logger.info(f"检测到图片消息，开始调用视觉模型分析...")
+                    logger.info(f"[{self.account_id}] 检测到图片消息，开始调用视觉模型分析...")
                     image_description = await self.analyze_image(send_image, item_description, send_message)
                     # 构建包含图片描述的完整消息
                     send_message = f"[图片]\n图片链接: {send_image}\n图片内容分析:\n{image_description}"
-                    logger.info(f"图片分析完成，描述长度: {len(image_description)} 字符")
+                    logger.info(f"[{self.account_id}] 图片分析完成，描述长度: {len(image_description)} 字符")
                 except Exception as e:
-                    logger.error(f"图片分析失败: {e}")
+                    logger.error(f"[{self.account_id}] 图片分析失败: {e}")
                     # 降级处理：仅记录图片链接
                     send_message = f"[图片]\n图片链接: {send_image}\n(图片分析失败，请查看原图)"
 
@@ -926,7 +957,7 @@ class XianyuLive:
             # 获取完整的对话上下文
             context = self.context_manager.get_context_by_chat(chat_id)
             # 生成回复
-            bot_reply = bot.generate_reply(
+            bot_reply = self.bot.generate_reply(
                 send_message,
                 item_description,
                 context=context
@@ -934,22 +965,22 @@ class XianyuLive:
             
             # 检查是否需要回复
             if bot_reply == "-":
-                logger.info(f"[无需回复] 用户 {send_user_name} 的消息被识别为无需回复类型")
+                logger.info(f"[{self.account_id}] [无需回复] 用户 {send_user_name} 的消息被识别为无需回复类型")
                 return
             
             # 添加用户消息到上下文
             self.context_manager.add_message_by_chat(chat_id, send_user_id, item_id, "user", send_message)
             
             # 检查是否为价格意图，如果是则增加议价次数
-            if bot.last_intent == "price":
+            if self.bot.last_intent == "price":
                 self.context_manager.increment_bargain_count_by_chat(chat_id)
                 bargain_count = self.context_manager.get_bargain_count_by_chat(chat_id)
-                logger.info(f"用户 {send_user_name} 对商品 {item_id} 的议价次数: {bargain_count}")
+                logger.info(f"[{self.account_id}] 用户 {send_user_name} 对商品 {item_id} 的议价次数: {bargain_count}")
             
             # 添加机器人回复到上下文
             self.context_manager.add_message_by_chat(chat_id, self.myid, item_id, "assistant", bot_reply)
             
-            logger.info(f"机器人回复: {bot_reply}")
+            logger.info(f"[{self.account_id}] 机器人回复: {bot_reply}")
             
             # 模拟人工输入延迟
             if self.simulate_human_typing:
@@ -960,14 +991,14 @@ class XianyuLive:
                 # 设置最大延迟上限，防止过长回复等待太久
                 total_delay = min(total_delay, 10.0)
 
-                logger.info(f"模拟人工输入，延迟发送 {total_delay:.2f} 秒...")
+                logger.info(f"[{self.account_id}] 模拟人工输入，延迟发送 {total_delay:.2f} 秒...")
                 await asyncio.sleep(total_delay)
 
             await self.send_msg(websocket, chat_id, send_user_id, bot_reply)
             
         except Exception as e:
-            logger.error(f"处理消息时发生错误: {str(e)}")
-            logger.debug(f"原始消息: {message_data}")
+            logger.error(f"[{self.account_id}] 处理消息时发生错误: {str(e)}")
+            logger.debug(f"[{self.account_id}] 原始消息: {message_data}")
 
     async def send_heartbeat(self, ws):
         """发送心跳包并等待响应"""
@@ -981,10 +1012,10 @@ class XianyuLive:
             }
             await ws.send(json.dumps(heartbeat_msg))
             self.last_heartbeat_time = time.time()
-            logger.debug("心跳包已发送")
+            logger.debug(f"[{self.account_id}] 心跳包已发送")
             return heartbeat_mid
         except Exception as e:
-            logger.error(f"发送心跳包失败: {e}")
+            logger.error(f"[{self.account_id}] 发送心跳包失败: {e}")
             raise
 
     async def heartbeat_loop(self, ws):
@@ -999,12 +1030,12 @@ class XianyuLive:
                 
                 # 检查上次心跳响应时间，如果超时则认为连接已断开
                 if (current_time - self.last_heartbeat_response) > (self.heartbeat_interval + self.heartbeat_timeout):
-                    logger.warning("心跳响应超时，可能连接已断开")
+                    logger.warning(f"[{self.account_id}] 心跳响应超时，可能连接已断开")
                     break
                 
                 await asyncio.sleep(1)
             except Exception as e:
-                logger.error(f"心跳循环出错: {e}")
+                logger.error(f"[{self.account_id}] 心跳循环出错: {e}")
                 break
 
     async def handle_heartbeat_response(self, message_data):
@@ -1018,10 +1049,10 @@ class XianyuLive:
                 and message_data["code"] == 200
             ):
                 self.last_heartbeat_response = time.time()
-                logger.debug("收到心跳响应")
+                logger.debug(f"[{self.account_id}] 收到心跳响应")
                 return True
         except Exception as e:
-            logger.error(f"处理心跳响应出错: {e}")
+            logger.error(f"[{self.account_id}] 处理心跳响应出错: {e}")
         return False
 
     async def main(self):
@@ -1045,11 +1076,15 @@ class XianyuLive:
                 async with websockets.connect(self.base_url, extra_headers=headers) as websocket:
                     self.ws = websocket
                     await self.init(websocket)
-                    
+
+                    # 更新状态为在线
+                    if self.status_registry:
+                        self.status_registry.update(self.account_id, "online", name=self.account_name)
+
                     # 初始化心跳时间
                     self.last_heartbeat_time = time.time()
                     self.last_heartbeat_response = time.time()
-                    
+
                     # 启动心跳任务
                     self.heartbeat_task = asyncio.create_task(self.heartbeat_loop(websocket))
 
@@ -1057,7 +1092,7 @@ class XianyuLive:
                     self.token_refresh_task = asyncio.create_task(self.token_refresh_loop())
 
                     # 启动时立即刷新一次商品信息
-                    logger.info("启动时执行商品信息刷新...")
+                    logger.info(f"[{self.account_id}] 启动时执行商品信息刷新...")
                     await self.refresh_all_items()
                     self.last_refresh_time = time.time()
 
@@ -1068,7 +1103,7 @@ class XianyuLive:
                         try:
                             # 检查是否需要重启连接
                             if self.connection_restart_flag:
-                                logger.info("检测到连接重启标志，准备重新建立连接...")
+                                logger.info(f"[{self.account_id}] 检测到连接重启标志，准备重新建立连接...")
                                 break
                                 
                             message_data = json.loads(message)
@@ -1096,16 +1131,20 @@ class XianyuLive:
                             await self.handle_message(message_data, websocket)
                                 
                         except json.JSONDecodeError:
-                            logger.error("消息解析失败")
+                            logger.error(f"[{self.account_id}] 消息解析失败")
                         except Exception as e:
-                            logger.error(f"处理消息时发生错误: {str(e)}")
-                            logger.debug(f"原始消息: {message}")
+                            logger.error(f"[{self.account_id}] 处理消息时发生错误: {str(e)}")
+                            logger.debug(f"[{self.account_id}] 原始消息: {message}")
 
             except websockets.exceptions.ConnectionClosed:
-                logger.warning("WebSocket连接已关闭")
-                
+                logger.warning(f"[{self.account_id}] WebSocket连接已关闭")
+                if self.status_registry:
+                    self.status_registry.update(self.account_id, "reconnecting", name=self.account_name)
+
             except Exception as e:
-                logger.error(f"连接发生错误: {e}")
+                logger.error(f"[{self.account_id}] 连接发生错误: {e}")
+                if self.status_registry:
+                    self.status_registry.update(self.account_id, "reconnecting", name=self.account_name, error=str(e))
                 
             finally:
                 # 清理任务
@@ -1136,7 +1175,7 @@ class XianyuLive:
                     if pending['messages']:
                         unprocessed_count += len(pending['messages'])
                         logger.warning(
-                            f"⚠️ 连接断开，会话 {chat_id} 有 {len(pending['messages'])} 条消息未完成处理"
+                            f"[{self.account_id}] ⚠️ 连接断开，会话 {chat_id} 有 {len(pending['messages'])} 条消息未完成处理"
                         )
 
                     # 取消延迟任务
@@ -1149,7 +1188,7 @@ class XianyuLive:
 
                 if unprocessed_count > 0:
                     logger.warning(
-                        f"⚠️ 共有 {unprocessed_count} 条消息因连接断开未完成回复，"
+                        f"[{self.account_id}] ⚠️ 共有 {unprocessed_count} 条消息因连接断开未完成回复，"
                         f"消息已保存到数据库，重连后用户可重新发送"
                     )
 
@@ -1160,80 +1199,90 @@ class XianyuLive:
 
                 # 如果是主动重启，立即重连；否则等待5秒
                 if self.connection_restart_flag:
-                    logger.info("主动重启连接，立即重连...")
+                    logger.info(f"[{self.account_id}] 主动重启连接，立即重连...")
                 else:
-                    logger.info("等待5秒后重连...")
+                    logger.info(f"[{self.account_id}] 等待5秒后重连...")
                     await asyncio.sleep(5)
 
 
+async def run_account(account_id: str, live: 'XianyuLive', status_registry):
+    """Run a single account with independent fault tolerance."""
+    retry_count = 0
+    while True:
+        try:
+            logger.info(f"[{account_id}] 启动账号...")
+            if status_registry:
+                status_registry.update(account_id, "connecting", name=live.account_name)
+            await live.main()
+            retry_count = 0
+        except Exception as e:
+            retry_count += 1
+            delay = min(5 * retry_count, 60)
+            logger.error(f"[{account_id}] 连接异常: {e}，{delay}秒后重连 (第{retry_count}次)")
+            if status_registry:
+                status_registry.update(
+                    account_id, "reconnecting",
+                    name=live.account_name,
+                    retry_count=retry_count,
+                    error=str(e),
+                )
+            await asyncio.sleep(delay)
 
-def check_and_complete_env():
-    """检查并补全关键环境变量"""
-    # 定义关键变量及其默认无效值（占位符）
-    critical_vars = {
-        "API_KEY": "默认使用通义千问,apikey通过百炼模型平台获取",
-        "COOKIES_STR": "your_cookies_here"
-    }
-    
-    env_path = ".env"
-    updated = False
-    
-    for key, placeholder in critical_vars.items():
-        curr_val = os.getenv(key)
-        
-        # 如果变量未设置，或者值等于占位符
-        if not curr_val or curr_val == placeholder:
-            logger.warning(f"配置项 [{key}] 未设置或为默认值，请输入")
-            while True:
-                val = input(f"请输入 {key}: ").strip()
-                if val:
-                    # 更新当前环境
-                    os.environ[key] = val
-                    
-                    # 尝试持久化到 .env
-                    try:
-                        # 如果没有.env文件，先创建
-                        if not os.path.exists(env_path):
-                            with open(env_path, 'w', encoding='utf-8') as f:
-                                pass # Create empty file
-                        
-                        set_key(env_path, key, val)
-                        updated = True
-                    except Exception as e:
-                        logger.warning(f"无法自动写入.env文件，请手动保存: {e}")
-                    break
-                else:
-                    print(f"{key} 不能为空，请重新输入")
-    
-    if updated:
-        logger.info("新的配置已保存/更新至 .env 文件中")
+
+async def async_main():
+    """Multi-account async entry point."""
+    from account_config import load_accounts_config
+    from health_server import AccountStatusRegistry, start_health_server
+
+    config = load_accounts_config("accounts.yaml")
+
+    # Create shared OpenAI client
+    client = OpenAI(
+        api_key=config.defaults["api_key"],
+        base_url=config.defaults.get("model_base_url", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
+    )
+
+    # Create status registry
+    status_registry = AccountStatusRegistry()
+
+    # Create account tasks
+    tasks = []
+    for account in config.accounts:
+        bot = XianyuReplyBot(
+            client=client,
+            account_id=account.id,
+            prompts_dir=account.prompts_dir,
+        )
+        live = XianyuLive(account, bot, status_registry)
+        tasks.append(run_account(account.id, live, status_registry))
+
+    logger.info(f"准备启动 {len(tasks)} 个账号: {[a.id for a in config.accounts]}")
+
+    # Start health server if enabled
+    health_tasks = []
+    if config.health_check and config.health_check.get("enabled", True):
+        health_server = await start_health_server(config.health_check, status_registry)
+        health_tasks.append(health_server.serve_forever())
+
+    # Run all accounts concurrently
+    await asyncio.gather(*health_tasks, *tasks)
 
 
 if __name__ == '__main__':
-    # 加载环境变量
+    # Load .env for ${VAR} resolution in accounts.yaml
     if os.path.exists(".env"):
         load_dotenv()
         logger.info("已加载 .env 配置")
-    
-    if os.path.exists(".env.example"):
-        load_dotenv(".env.example")  # 不会覆盖已存在的变量
-        logger.info("已加载 .env.example 默认配置")
-    
-    # 配置日志级别
+
+    # Configure logging
     log_level = os.getenv("LOG_LEVEL", "DEBUG").upper()
-    logger.remove()  # 移除默认handler
+    logger.remove()
     logger.add(
         sys.stderr,
         level=log_level,
         format="<green>{time:YYYY-MM-DD HH:mm:ss.SSS}</green> | <level>{level: <8}</level> | <cyan>{name}</cyan>:<cyan>{function}</cyan>:<cyan>{line}</cyan> - <level>{message}</level>"
     )
     logger.info(f"日志级别设置为: {log_level}")
-    
-    # 交互式检查并补全配置
-    check_and_complete_env()
-    
-    cookies_str = os.getenv("COOKIES_STR")
-    bot = XianyuReplyBot()
-    xianyuLive = XianyuLive(cookies_str)
-    # 常驻进程
-    asyncio.run(xianyuLive.main())
+
+    asyncio.run(async_main())
+

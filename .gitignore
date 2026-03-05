@@ -55,3 +55,6 @@ htmlcov/
 .claude/
 .qoder/
 .env
+
+# Multi-account config (contains account-specific settings)
+accounts.yaml

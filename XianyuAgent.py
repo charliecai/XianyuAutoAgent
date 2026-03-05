@@ -6,13 +6,28 @@ from loguru import logger
 
 
 class XianyuReplyBot:
-    def __init__(self):
-        # 初始化OpenAI客户端
-        self.client = OpenAI(
-            api_key=os.getenv("API_KEY"),
-            base_url=os.getenv("MODEL_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
-        )
-        self._init_system_prompts()
+    def __init__(self, client=None, account_id="default", prompts_dir=None, default_prompts_dir="prompts"):
+        """Initialize the reply bot.
+
+        Args:
+            client: OpenAI client instance (shared across accounts).
+                    If None, creates one from env vars (backward compat).
+            account_id: Unique account identifier for logging.
+            prompts_dir: Account-specific prompts directory (optional override).
+            default_prompts_dir: Default prompts directory for fallback.
+        """
+        self.account_id = account_id
+        # Use injected client or create one from env vars (backward compat)
+        if client is not None:
+            self.client = client
+        else:
+            self.client = OpenAI(
+                api_key=os.getenv("API_KEY"),
+                base_url=os.getenv("MODEL_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
+            )
+        self.prompts_dir = prompts_dir
+        self.default_prompts_dir = default_prompts_dir
+        self._init_system_prompts(prompts_dir, default_prompts_dir)
         self._init_agents()
         self.router = IntentRouter(self.agents['classify'])
         self.last_intent = None  # 记录最后一次意图
@@ -21,47 +36,63 @@ class XianyuReplyBot:
     def _init_agents(self):
         """初始化各领域Agent"""
         self.agents = {
-            'classify':ClassifyAgent(self.client, self.classify_prompt, self._safe_filter),
-            'price': PriceAgent(self.client, self.price_prompt, self._safe_filter),
-            'tech': TechAgent(self.client, self.tech_prompt, self._safe_filter),
-            'default': DefaultAgent(self.client, self.default_prompt, self._safe_filter),
+            'classify': ClassifyAgent(self.client, self.classify_prompt, self._safe_filter, self.account_id),
+            'price': PriceAgent(self.client, self.price_prompt, self._safe_filter, self.account_id),
+            'tech': TechAgent(self.client, self.tech_prompt, self._safe_filter, self.account_id),
+            'default': DefaultAgent(self.client, self.default_prompt, self._safe_filter, self.account_id),
         }
 
-    def _init_system_prompts(self):
-        """初始化各Agent专用提示词，优先加载用户自定义文件，否则使用Example默认文件"""
-        prompt_dir = "prompts"
-        
-        def load_prompt_content(name: str) -> str:
-            """尝试加载提示词文件，优先从 hongmacode 子目录，否则从根目录"""
-            # 优先加载 hongmacode/target.txt
-            hongmacode_path = os.path.join(prompt_dir, "hongmacode", f"{name}.txt")
-            if os.path.exists(hongmacode_path):
-                file_path = hongmacode_path
-            # 其次加载 target.txt
-            elif os.path.exists(os.path.join(prompt_dir, f"{name}.txt")):
-                file_path = os.path.join(prompt_dir, f"{name}.txt")
-            # 最后加载 target_example.txt
-            else:
-                file_path = os.path.join(prompt_dir, f"{name}_example.txt")
+    def _init_system_prompts(self, prompts_dir=None, default_prompts_dir="prompts"):
+        """初始化各Agent专用提示词，支持账号级别覆盖。
 
-            with open(file_path, "r", encoding="utf-8") as f:
+        Loading priority (highest to lowest):
+        1. {prompts_dir}/{name}.txt (account-specific, if prompts_dir is set)
+        2. {default_prompts_dir}/hongmacode/{name}.txt (existing priority path)
+        3. {default_prompts_dir}/{name}.txt (default shared)
+        4. {default_prompts_dir}/{name}_example.txt (example fallback)
+        """
+        def load_prompt_content(name: str) -> str:
+            """尝试按优先级加载提示词文件"""
+            # 1. Account-specific override
+            if prompts_dir:
+                account_path = os.path.join(prompts_dir, f"{name}.txt")
+                if os.path.exists(account_path):
+                    with open(account_path, "r", encoding="utf-8") as f:
+                        content = f.read()
+                        logger.debug(f"[{self.account_id}] 已加载账号专属 {name} 提示词: {account_path}")
+                        return content
+
+            # 2. hongmacode subdirectory
+            hongmacode_path = os.path.join(default_prompts_dir, "hongmacode", f"{name}.txt")
+            if os.path.exists(hongmacode_path):
+                with open(hongmacode_path, "r", encoding="utf-8") as f:
+                    content = f.read()
+                    logger.debug(f"[{self.account_id}] 已加载 {name} 提示词: {hongmacode_path}")
+                    return content
+
+            # 3. Default directory
+            default_path = os.path.join(default_prompts_dir, f"{name}.txt")
+            if os.path.exists(default_path):
+                with open(default_path, "r", encoding="utf-8") as f:
+                    content = f.read()
+                    logger.debug(f"[{self.account_id}] 已加载 {name} 提示词: {default_path}")
+                    return content
+
+            # 4. Example fallback
+            example_path = os.path.join(default_prompts_dir, f"{name}_example.txt")
+            with open(example_path, "r", encoding="utf-8") as f:
                 content = f.read()
-                logger.debug(f"已加载 {name} 提示词，路径: {file_path}, 长度: {len(content)} 字符")
+                logger.debug(f"[{self.account_id}] 已加载 {name} 示例提示词: {example_path}")
                 return content
 
         try:
-            # 加载分类提示词
             self.classify_prompt = load_prompt_content("classify_prompt")
-            # 加载价格提示词
             self.price_prompt = load_prompt_content("price_prompt")
-            # 加载技术提示词
             self.tech_prompt = load_prompt_content("tech_prompt")
-            # 加载默认提示词
             self.default_prompt = load_prompt_content("default_prompt")
-                
-            logger.info("成功加载所有提示词")
+            logger.info(f"[{self.account_id}] 成功加载所有提示词")
         except Exception as e:
-            logger.error(f"加载提示词时出错: {e}")
+            logger.error(f"[{self.account_id}] 加载提示词时出错: {e}")
             raise
 
     def _safe_filter(self, text: str) -> str:
@@ -77,38 +108,31 @@ class XianyuReplyBot:
 
     def generate_reply(self, user_msg: str, item_desc: str, context: List[Dict]) -> str:
         """生成回复主流程"""
-        # 记录用户消息
-        # logger.debug(f'用户所发消息: {user_msg}')
-        
         formatted_context = self.format_history(context)
-        # logger.debug(f'对话历史: {formatted_context}')
-        
+
         # 1. 路由决策
         detected_intent = self.router.detect(user_msg, item_desc, formatted_context)
 
-
-
         # 2. 获取对应Agent
-
         internal_intents = {'classify'}  # 定义不对外开放的Agent
 
         if detected_intent == 'no_reply':
             # 无需回复的情况
-            logger.info(f'意图识别完成: no_reply - 无需回复')
+            logger.info(f'[{self.account_id}] 意图识别完成: no_reply - 无需回复')
             self.last_intent = 'no_reply'
             return "-"  # 返回特殊标记，表示无需回复
         elif detected_intent in self.agents and detected_intent not in internal_intents:
             agent = self.agents[detected_intent]
-            logger.info(f'意图识别完成: {detected_intent}')
+            logger.info(f'[{self.account_id}] 意图识别完成: {detected_intent}')
             self.last_intent = detected_intent  # 保存当前意图
         else:
             agent = self.agents['default']
-            logger.info(f'意图识别完成: default')
+            logger.info(f'[{self.account_id}] 意图识别完成: default')
             self.last_intent = 'default'  # 保存当前意图
-        
+
         # 3. 获取议价次数
         bargain_count = self._extract_bargain_count(context)
-        logger.info(f'议价次数: {bargain_count}')
+        logger.info(f'[{self.account_id}] 议价次数: {bargain_count}')
 
         # 4. 生成回复
         return agent.generate(
@@ -117,14 +141,13 @@ class XianyuReplyBot:
             context=formatted_context,
             bargain_count=bargain_count
         )
-    
+
     def _extract_bargain_count(self, context: List[Dict]) -> int:
-        """
-        从上下文中提取议价次数信息
-        
+        """从上下文中提取议价次数信息。
+
         Args:
             context: 对话历史
-            
+
         Returns:
             int: 议价次数，如果没有找到则返回0
         """
@@ -142,10 +165,10 @@ class XianyuReplyBot:
 
     def reload_prompts(self):
         """重新加载所有提示词"""
-        logger.info("正在重新加载提示词...")
-        self._init_system_prompts()
+        logger.info(f"[{self.account_id}] 正在重新加载提示词...")
+        self._init_system_prompts(self.prompts_dir, self.default_prompts_dir)
         self._init_agents()
-        logger.info("提示词重新加载完成")
+        logger.info(f"[{self.account_id}] 提示词重新加载完成")
 
 
 class IntentRouter:
@@ -156,7 +179,7 @@ class IntentRouter:
             'tech': {  # 技术类优先判定
                 'keywords': ['参数', '规格', '型号', '连接', '对比'],
                 'patterns': [
-                    r'和.+比'             
+                    r'和.+比'
                 ]
             },
             'price': {
@@ -169,31 +192,26 @@ class IntentRouter:
     def detect(self, user_msg: str, item_desc, context) -> str:
         """三级路由策略（技术优先）"""
         text_clean = re.sub(r'[^\w\u4e00-\u9fa5]', '', user_msg)
-        
+
         # 1. 技术类关键词优先检查
         if any(kw in text_clean for kw in self.rules['tech']['keywords']):
-            # logger.debug(f"技术类关键词匹配: {[kw for kw in self.rules['tech']['keywords'] if kw in text_clean]}")
             return 'tech'
-            
+
         # 2. 技术类正则优先检查
         for pattern in self.rules['tech']['patterns']:
             if re.search(pattern, text_clean):
-                # logger.debug(f"技术类正则匹配: {pattern}")
                 return 'tech'
 
         # 3. 价格类检查
         for intent in ['price']:
             if any(kw in text_clean for kw in self.rules[intent]['keywords']):
-                # logger.debug(f"价格类关键词匹配: {[kw for kw in self.rules[intent]['keywords'] if kw in text_clean]}")
                 return intent
-            
+
             for pattern in self.rules[intent]['patterns']:
                 if re.search(pattern, text_clean):
-                    # logger.debug(f"价格类正则匹配: {pattern}")
                     return intent
-        
+
         # 4. 大模型兜底
-        # logger.debug("使用大模型进行意图分类")
         return self.classify_agent.generate(
             user_msg=user_msg,
             item_desc=item_desc,
@@ -204,10 +222,19 @@ class IntentRouter:
 class BaseAgent:
     """Agent基类"""
 
-    def __init__(self, client, system_prompt, safety_filter):
+    def __init__(self, client, system_prompt, safety_filter, account_id="default"):
+        """Initialize base agent.
+
+        Args:
+            client: OpenAI client instance.
+            system_prompt: System prompt text for this agent.
+            safety_filter: Callable for filtering unsafe content.
+            account_id: Account identifier for logging.
+        """
         self.client = client
         self.system_prompt = system_prompt
         self.safety_filter = safety_filter
+        self.account_id = account_id
 
     def generate(self, user_msg: str, item_desc: str, context: str, bargain_count: int = 0) -> str:
         """生成回复模板方法"""
@@ -262,7 +289,6 @@ class TechAgent(BaseAgent):
     def generate(self, user_msg: str, item_desc: str, context: str, bargain_count: int=0) -> str:
         """重写生成逻辑"""
         messages = self._build_messages(user_msg, item_desc, context)
-        # messages[0]['content'] += "\n▲知识库：\n" + self._fetch_tech_specs()
 
         response = self.client.chat.completions.create(
             model=os.getenv("MODEL_NAME", "qwen-max"),
@@ -276,11 +302,6 @@ class TechAgent(BaseAgent):
         )
 
         return self.safety_filter(response.choices[0].message.content)
-
-
-    # def _fetch_tech_specs(self) -> str:
-    #     """模拟获取技术参数（可连接数据库）"""
-    #     return "功率：200W@8Ω\n接口：XLR+RCA\n频响：20Hz-20kHz"
 
 
 class ClassifyAgent(BaseAgent):
